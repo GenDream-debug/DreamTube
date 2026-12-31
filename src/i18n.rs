@@ -309,4 +309,38 @@ mod tests {
         assert_eq!(AppLanguage::PortugueseBrazil.translate("Home"), "Início");
         assert_eq!(AppLanguage::PortugueseBrazil.translate("Subscribe"), "Inscrever-se");
     }
+
+    #[test]
+    fn qol_keys_exist_in_every_locale() {
+        let keys = [
+            "Gaming mode",
+            "Boss / Panic mute",
+            "Auto-pause on lock or audio disconnect",
+            "Preferred monitor (Fullscreen & PiP)",
+            "< 10 min",
+            "10–30 min",
+            "30+ min",
+            "Unwatched only",
+            "Auto-clean watched (90%)",
+            "Restore full backup",
+            "Local Watch Insights",
+            "SponsorBlock time saved",
+        ];
+        for &(language, _) in AppLanguage::OPTIONS {
+            let Some(catalog) = language.catalog() else {
+                continue;
+            };
+            let messages = catalog.messages();
+            for key in keys {
+                let value = messages
+                    .get(key)
+                    .unwrap_or_else(|| panic!("missing key {key:?} in {}", language.code()));
+                assert!(
+                    !value.trim().is_empty(),
+                    "empty key {key:?} in {}",
+                    language.code()
+                );
+            }
+        }
+    }
 }

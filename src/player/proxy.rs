@@ -292,6 +292,61 @@ pub(super) fn local_caption(track: &crate::api::types::CaptionTrack, subrandr: b
     }
 }
 
+/// Serves two normalized VOD caption tracks merged into one stacked WebVTT stream.
+pub(super) fn local_dual_caption(
+    primary: &crate::api::types::CaptionTrack,
+    secondary: &crate::api::types::CaptionTrack,
+) -> String {
+    if (!primary.url.starts_with("http://") && !primary.url.starts_with("https://"))
+        || (!secondary.url.starts_with("http://") && !secondary.url.starts_with("https://"))
+    {
+        return local_caption(primary, false);
+    }
+    let Some(p) = proxy() else {
+        return primary.url.clone();
+    };
+    let id1 = register(p, &primary.url, None, if primary.auto { CAPTION_ASR } else { CAPTION });
+    let id2 = register(p, &secondary.url, None, if secondary.auto { CAPTION_ASR } else { CAPTION });
+    format!("{}/dc/{id1}/{id2}.vtt", p.base())
+}
+
+fn dual_caption_body(
+    key: &str,
+    p_url: &str,
+    p_auto: bool,
+    s_url: &str,
+    s_auto: bool,
+) -> Option<CaptionBody> {
+    static CACHE: Mutex<VecDeque<(String, CaptionBody)>> = Mutex::new(VecDeque::new());
+    const MAX_CACHE: usize = 32 * 1024 * 1024;
+    if let Some(body) = CACHE.lock().iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
+        return Some(body);
+    }
+    let p_raw = crate::api::http::get_bytes(p_url, &[]).ok()?;
+    let p_text = std::str::from_utf8(&p_raw).ok()?;
+    let s_raw = crate::api::http::get_bytes(s_url, &[]).ok();
+    let s_text = s_raw.as_deref().and_then(|b| std::str::from_utf8(b).ok());
+    let merged = match s_text {
+        Some(st) => super::captions::merge_dual_webvtt(p_text, p_auto, st, s_auto),
+        None => super::captions::render_webvtt(p_text, p_auto),
+    };
+    let bytes = merged.map_or(p_raw, String::into_bytes);
+    let body: CaptionBody = (bytes.into(), "text/vtt");
+    if s_text.is_some() && body.0.len() <= MAX_CACHE {
+        let mut cache = CACHE.lock();
+        if let Some(old) = cache.iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
+            return Some(old);
+        }
+        let mut size = cache.iter().map(|(_, (b, _))| b.len()).sum::<usize>() + body.0.len();
+        while cache.len() >= 12 || size > MAX_CACHE {
+            let Some((_, (old, _))) = cache.pop_front() else { break };
+            size -= old.len();
+        }
+        cache.push_back((key.to_owned(), body.clone()));
+    }
+    Some(body)
+}
+
 /// Render a caption track for mpv. Styled tracks are served as their srv3 version when mpv
 /// renders it through subrandr (it sniffs the content, so the `.vtt` URL does not matter).
 /// Everything else is normalized WebVTT. The flag is false when a wanted srv3 version could not
@@ -778,6 +833,21 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         return match lookup(rest) {
             Some(url) => serve_playlist(&mut conn, p, &url, max, audio.as_deref(), param("avc") == Some("1")),
             None => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/dc/") {
+        let mut parts = rest.split('/');
+        let first = parts.next().and_then(id_of).and_then(|id| p.table.lock().get_stream(id));
+        let second = parts.next().and_then(id_of).and_then(|id| p.table.lock().get_stream(id));
+        return match (first, second) {
+            (Some((p_url, _, p_mime, _)), Some((s_url, _, s_mime, _))) => {
+                match dual_caption_body(rest, &p_url, p_mime == CAPTION_ASR, &s_url, s_mime == CAPTION_ASR) {
+                    Some((body, mime)) => super::captions::write_http_response(&mut conn, &body, mime, range, method == "HEAD"),
+                    None => serve_pass(&mut conn, &p_url, range, method == "HEAD"),
+                }
+            }
+            (Some((p_url, _, _, _)), None) => serve_pass(&mut conn, &p_url, range, method == "HEAD"),
+            _ => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
         };
     }
     if let Some(rest) = path.strip_prefix("/c/") {

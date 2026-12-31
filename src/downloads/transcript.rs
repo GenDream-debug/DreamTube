@@ -13,10 +13,11 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-struct Cue {
-    start: u64,
-    duration: Option<u64>,
-    text: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cue {
+    pub start: u64,
+    pub duration: Option<u64>,
+    pub text: String,
 }
 
 fn cues(payload: &Value) -> Result<Vec<Cue>> {
@@ -149,7 +150,7 @@ impl Choice {
     }
 }
 
-fn choices(info: StreamInfo) -> Vec<Choice> {
+pub fn choices_from_info(info: &StreamInfo) -> Vec<Choice> {
     let original = info
         .original_language
         .as_deref()
@@ -174,12 +175,13 @@ fn choices(info: StreamInfo) -> Vec<Choice> {
     let mut urls = std::collections::HashSet::new();
     let mut tracks: Vec<_> = info
         .captions
-        .into_iter()
+        .iter()
         .filter(|c| {
             c.json3_url
                 .as_deref()
                 .is_some_and(|url| !url.is_empty() && urls.insert(url.to_owned()))
         })
+        .cloned()
         .map(|track| {
             let original = original.as_deref().is_some_and(|lang| {
                 track
@@ -198,6 +200,57 @@ fn choices(info: StreamInfo) -> Vec<Choice> {
         )
     });
     tracks
+}
+
+fn choices(info: StreamInfo) -> Vec<Choice> {
+    choices_from_info(&info)
+}
+
+pub fn fetch_cues(video_id: &str, track: &CaptionTrack) -> Result<Vec<Cue>> {
+    match read_track(track) {
+        Err(_) if streams::ytdlp_path().is_some() => {
+            let refreshed = streams::ytdlp_streams(video_id)?;
+            let mut matches = refreshed
+                .captions
+                .iter()
+                .filter(|other| equivalent(track, other) && other.json3_url.is_some());
+            let first = matches
+                .next()
+                .ok_or_else(|| anyhow!(t("Could not load captions").to_owned()))?;
+            if matches.next().is_some() {
+                bail!("{}", t("Could not load captions"));
+            }
+            read_track(first)
+        }
+        result => result,
+    }
+}
+
+pub fn search_cues(cues: &[Cue], query: &str) -> Vec<usize> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|s| s.to_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return (0..cues.len()).collect();
+    }
+    cues.iter()
+        .enumerate()
+        .filter(|(_, cue)| {
+            let lower = cue.text.to_lowercase();
+            tokens.iter().all(|tok| lower.contains(tok))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub fn active_cue_index(cues: &[Cue], time_secs: f64) -> Option<usize> {
+    if cues.is_empty() || !time_secs.is_finite() {
+        return None;
+    }
+    let ms = (time_secs.max(0.0) * 1000.0) as u64 + 100;
+    let idx = cues.partition_point(|c| c.start <= ms);
+    idx.checked_sub(1)
 }
 
 pub fn available(video_id: &str) -> Result<Vec<Choice>> {
@@ -426,5 +479,35 @@ mod tests {
         );
         assert!(srt(&c, false).contains("00:00:08,000"));
         assert!(cues(&json!({"events":[]})).is_err());
+    }
+
+    #[test]
+    fn searches_and_tracks_active_transcript_cue() {
+        let list = vec![
+            Cue {
+                start: 1000,
+                duration: Some(2000),
+                text: "Hello Rust world".into(),
+            },
+            Cue {
+                start: 5000,
+                duration: Some(2000),
+                text: "Building desktop apps with GPUI".into(),
+            },
+            Cue {
+                start: 9000,
+                duration: Some(2000),
+                text: "Fast video playback via libmpv".into(),
+            },
+        ];
+        assert_eq!(search_cues(&list, ""), vec![0, 1, 2]);
+        assert_eq!(search_cues(&list, "  rust hello "), vec![0]);
+        assert_eq!(search_cues(&list, "GPUI apps"), vec![1]);
+        assert!(search_cues(&list, "nonexistent").is_empty());
+        assert_eq!(active_cue_index(&list, 0.2), None);
+        assert_eq!(active_cue_index(&list, 1.0), Some(0));
+        assert_eq!(active_cue_index(&list, 4.95), Some(1));
+        assert_eq!(active_cue_index(&list, 20.0), Some(2));
+        assert_eq!(active_cue_index(&[], 5.0), None);
     }
 }

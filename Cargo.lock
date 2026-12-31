@@ -1335,6 +1335,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "dreamtube"
+version = "1.0.7"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "dirs 6.0.0",
+ "embed-resource",
+ "futures",
+ "gpui-kit",
+ "if-addrs",
+ "image",
+ "libloading 0.9.1",
+ "objc2 0.6.5",
+ "open",
+ "parking_lot",
+ "rand 0.9.5",
+ "raw-window-handle",
+ "rquickjs",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.1",
+ "smallvec",
+ "unicode-linebreak",
+ "unicode-segmentation",
+ "ureq",
+ "url",
+ "wayland-client",
+ "wayland-protocols",
+ "windows 0.62.2",
+ "x11rb",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6119,43 +6156,6 @@ name = "str_indices"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
-
-[[package]]
-name = "streamtube"
-version = "1.0.7"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "dirs 6.0.0",
- "embed-resource",
- "futures",
- "gpui-kit",
- "if-addrs",
- "image",
- "libloading 0.9.1",
- "objc2 0.6.5",
- "open",
- "parking_lot",
- "rand 0.9.5",
- "raw-window-handle",
- "rquickjs",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.1",
- "smallvec",
- "unicode-linebreak",
- "unicode-segmentation",
- "ureq",
- "url",
- "wayland-client",
- "wayland-protocols",
- "windows 0.62.2",
- "x11rb",
- "zbus 5.19.0",
-]
 
 [[package]]
 name = "strict-num"

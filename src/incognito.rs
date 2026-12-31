@@ -78,7 +78,11 @@ mod tests {
         let q = "incog_test_query_1";
         let _guard = TestGuard::enable();
 
-        crate::store::history_add(&VideoItem { id: vid.into(), title: "Secret".into(), ..Default::default() });
+        crate::store::history_add(&VideoItem {
+            id: vid.into(),
+            title: "Secret".into(),
+            ..Default::default()
+        });
         crate::store::history_progress(vid, 42.0, 200.0);
         assert!(crate::store::resume_position(vid).is_none());
 
@@ -92,7 +96,11 @@ mod tests {
         assert_eq!(crate::store::rating(vid), 0);
 
         drop(_guard);
-        assert!(crate::store::history_list(vid, 10).iter().all(|h| h.video.id != vid));
+        assert!(
+            crate::store::history_list(vid, 10)
+                .iter()
+                .all(|h| h.video.id != vid)
+        );
         assert!(!crate::store::search_history(q, 10).iter().any(|s| s == q));
         assert!(crate::store::channel_speed(ch).is_none());
         assert_eq!(crate::store::rating(vid), 0);
@@ -100,7 +108,10 @@ mod tests {
 
     #[test]
     fn incognito_icon_asset_loads() {
-        let bytes = crate::assets::Assets.load("icons/incognito.svg").unwrap().unwrap();
+        let bytes = crate::assets::Assets
+            .load("icons/incognito.svg")
+            .unwrap()
+            .unwrap();
         let svg = std::str::from_utf8(&bytes).unwrap();
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
     }

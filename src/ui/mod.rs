@@ -7,13 +7,13 @@ pub mod music;
 pub mod pages;
 pub mod pip;
 pub mod slot;
-pub mod transcript_menu;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod topbar_drag;
+pub mod transcript_menu;
 pub mod widgets;
 
-use gpui_kit::*;
 pub use gpui_kit::prelude::*;
+use gpui_kit::*;
 use std::sync::Arc;
 
 // ───────────────────────── palette ─────────────────────────
@@ -44,24 +44,28 @@ impl Pal {
     /// A button while it's held down: a step past `hover`, like youtube.com's
     /// press feedback.
     pub fn pressed(&self) -> Hsla {
-        if self.dark { rgb(0x4a4a4a).into() } else { rgb(0xd4d4d4).into() }
+        if self.dark {
+            rgb(0x4a4a4a).into()
+        } else {
+            rgb(0xd4d4d4).into()
+        }
     }
 
     pub fn new(dark: bool, accent: u32) -> Self {
         if dark {
             Self {
                 dark,
-                bg: rgb(0x0f0f0f).into(),
-                surface: rgb(0x212121).into(),
-                surface2: rgb(0x282828).into(),
-                hover: rgb(0x3a3a3a).into(),
-                border: rgb(0x303030).into(),
+                bg: rgb(0x101115).into(),
+                surface: rgb(0x191b22).into(),
+                surface2: rgb(0x242731).into(),
+                hover: rgb(0x303441).into(),
+                border: rgb(0x353946).into(),
                 text: rgb(0xf1f1f1).into(),
-                text2: rgb(0xaaaaaa).into(),
-                text3: rgb(0x717171).into(),
+                text2: rgb(0xb6bbc9).into(),
+                text3: rgb(0x9299ac).into(),
                 accent: rgb(accent).into(),
                 link: rgb(0x3ea6ff).into(),
-                chip: rgb(0x272727).into(),
+                chip: rgb(0x232630).into(),
                 chip_active_bg: rgb(0xf1f1f1).into(),
                 chip_active_fg: rgb(0x0f0f0f).into(),
                 members: rgb(0x2ba640).into(),
@@ -69,11 +73,11 @@ impl Pal {
         } else {
             Self {
                 dark,
-                bg: rgb(0xffffff).into(),
-                surface: rgb(0xf2f2f2).into(),
+                bg: rgb(0xf5f7fb).into(),
+                surface: rgb(0xffffff).into(),
                 surface2: rgb(0xffffff).into(),
-                hover: rgb(0xe5e5e5).into(),
-                border: rgb(0xe0e0e0).into(),
+                hover: rgb(0xe8edf6).into(),
+                border: rgb(0xdce1eb).into(),
                 text: rgb(0x0f0f0f).into(),
                 text2: rgb(0x606060).into(),
                 text3: rgb(0x909090).into(),
@@ -104,14 +108,35 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     let s = crate::store::settings_snapshot();
     let dark = match s.theme.as_str() {
         "light" => false,
-        "system" => window.as_ref().map(|w| matches!(w.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)).unwrap_or(true),
+        "system" => window
+            .as_ref()
+            .map(|w| {
+                matches!(
+                    w.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                )
+            })
+            .unwrap_or(true),
         _ => true,
     };
-    let p = Pal::new(dark, s.accent);
+    let mut p = Pal::new(dark, s.accent);
+    let tones = match s.theme.as_str() {
+        "oled" => Some([0x000000, 0x0d0d0d, 0x191919, 0x292929, 0x303030]),
+        "slate" => Some([0x0a1220, 0x121e30, 0x1d2c43, 0x273b56, 0x314460]),
+        _ => None,
+    };
+    if let Some(colors) = tones {
+        [p.bg, p.surface, p.surface2, p.hover, p.border] = colors.map(|v| rgb(v).into());
+        p.chip = p.surface2;
+    }
     cx.set_global(p);
     let rem = rem_size_for_scale(s.ui_scale);
     gpui_kit::component::Theme::change(
-        if dark { gpui_kit::component::ThemeMode::Dark } else { gpui_kit::component::ThemeMode::Light },
+        if dark {
+            gpui_kit::component::ThemeMode::Dark
+        } else {
+            gpui_kit::component::ThemeMode::Light
+        },
         window,
         cx,
     );
@@ -130,13 +155,18 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
 /// A Lucide icon. Give it a `text_color`: an svg paints only with its own colour
 /// (it doesn't inherit the parent's), so one without stays invisible.
 pub fn icon(name: &str) -> Svg {
-    svg().path(SharedString::from(format!("icons/{name}.svg"))).flex_none().size_5()
+    svg()
+        .path(SharedString::from(format!("icons/{name}.svg")))
+        .flex_none()
+        .size_5()
 }
 
 // ───────────────────────── background work ─────────────────────────
 
 /// Runs blocking work on a dedicated OS thread and returns a future for its result.
-pub fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = T> {
+pub fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl std::future::Future<Output = T> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
@@ -152,7 +182,9 @@ pub struct UreqHttp {
 
 impl UreqHttp {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { ua: http_client::http::HeaderValue::from_static(crate::api::http::BROWSER_UA) })
+        Arc::new(Self {
+            ua: http_client::http::HeaderValue::from_static(crate::api::http::BROWSER_UA),
+        })
     }
 }
 
@@ -168,7 +200,10 @@ impl http_client::HttpClient for UreqHttp {
     fn send(
         &self,
         req: http_client::Request<http_client::AsyncBody>,
-    ) -> futures::future::BoxFuture<'static, anyhow::Result<http_client::Response<http_client::AsyncBody>>> {
+    ) -> futures::future::BoxFuture<
+        'static,
+        anyhow::Result<http_client::Response<http_client::AsyncBody>>,
+    > {
         let uri = req.uri().to_string();
         Box::pin(async move {
             let bytes = blocking(move || crate::api::http::get_bytes(&uri, &[])).await?;
@@ -224,7 +259,11 @@ pub fn toast_with_action(
     toast_with_actions(cx, text, action.into_iter().collect());
 }
 
-pub fn toast_with_actions(cx: &mut App, text: impl Into<SharedString>, actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>) {
+pub fn toast_with_actions(
+    cx: &mut App,
+    text: impl Into<SharedString>,
+    actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>,
+) {
     toast_with_actions_for(cx, text, actions, std::time::Duration::from_secs(4));
 }
 
@@ -236,11 +275,20 @@ pub fn toast_with_actions_for(
     mut actions: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut App)>)>,
     life: std::time::Duration,
 ) {
-    let action = if actions.is_empty() { None } else { Some(actions.remove(0)) };
+    let action = if actions.is_empty() {
+        None
+    } else {
+        Some(actions.remove(0))
+    };
     let t = cx.default_global::<Toasts>();
     t.next += 1;
     let id = t.next;
-    t.items.push(Toast { id, text: text.into(), action, extra: actions });
+    t.items.push(Toast {
+        id,
+        text: text.into(),
+        action,
+        extra: actions,
+    });
     if t.items.len() > 4 {
         t.items.remove(0);
     }
@@ -276,11 +324,20 @@ pub fn icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<D
 }
 
 /// Pill button with optional icon.
-pub fn pill(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+pub fn pill(
+    id: impl Into<ElementId>,
+    icon_name: Option<&str>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     let p = pal(cx);
     let label: SharedString = label.into();
     let translated = crate::i18n::t(&label);
-    let label = if translated != label.as_ref() { SharedString::from(translated.to_owned()) } else { label };
+    let label = if translated != label.as_ref() {
+        SharedString::from(translated.to_owned())
+    } else {
+        label
+    };
     div()
         .id(id.into())
         .flex()
@@ -297,11 +354,18 @@ pub fn pill(id: impl Into<ElementId>, icon_name: Option<&str>, label: impl Into<
         .text_color(p.text)
         .hover(move |s| s.bg(p.hover))
         .active(move |s| s.bg(p.pressed()))
-        .when_some(icon_name.map(str::to_string), |d, n| d.child(icon(&n).size_4().text_color(p.text)))
+        .when_some(icon_name.map(str::to_string), |d, n| {
+            d.child(icon(&n).size_4().text_color(p.text))
+        })
         .when(!label.is_empty(), |d| d.child(label))
 }
 
-pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, cx: &App) -> Stateful<Div> {
+pub fn chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> Stateful<Div> {
     let p = pal(cx);
     div()
         .id(id.into())
@@ -312,28 +376,33 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bo
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .when(active, |d| d.bg(p.chip_active_bg).text_color(p.chip_active_fg))
-        .when(!active, move |d| d.bg(p.chip).text_color(p.text).hover(move |s| s.bg(p.hover)).active(move |s| s.bg(p.pressed())))
+        .when(active, |d| {
+            d.bg(p.chip_active_bg).text_color(p.chip_active_fg)
+        })
+        .when(!active, move |d| {
+            d.bg(p.chip)
+                .text_color(p.text)
+                .hover(move |s| s.bg(p.hover))
+                .active(move |s| s.bg(p.pressed()))
+        })
         .child(label.into())
 }
 
 pub fn spinner(cx: &App) -> impl IntoElement {
+    if crate::perf::UI_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return div();
+    }
     let p = pal(cx);
-    div()
-        .flex()
-        .w_full()
-        .justify_center()
-        .py_8()
-        .child(
-            icon("loader-circle")
-                .size_8()
-                .text_color(p.text2)
-                .with_animation(
-                    "spin",
-                    Animation::new(std::time::Duration::from_millis(900)).repeat(),
-                    |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
-                ),
-        )
+    div().flex().w_full().justify_center().py_8().child(
+        icon("loader-circle")
+            .size_8()
+            .text_color(p.text2)
+            .with_animation(
+                "spin",
+                Animation::new(std::time::Duration::from_millis(900)).repeat(),
+                |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
+            ),
+    )
 }
 
 pub fn localize_placeholder(
@@ -359,29 +428,54 @@ pub fn empty_state(icon_name: &str, title: &str, subtitle: &str, cx: &App) -> Di
         .py_20()
         .w_full()
         .child(icon(icon_name).size_16().text_color(p.text3))
-        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(crate::i18n::t(title).to_string()))
-        .child(div().text_sm().text_color(p.text2).max_w(px(480.)).text_center().child(subtitle.to_string()))
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(crate::i18n::t(title).to_string()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(p.text2)
+                .max_w(px(480.))
+                .text_center()
+                .child(subtitle.to_string()),
+        )
 }
 
 pub fn error_state(err: &str, cx: &App) -> Div {
-    empty_state("circle-alert", "Something went wrong", &friendly_error(err), cx)
+    empty_state(
+        "circle-alert",
+        "Something went wrong",
+        &friendly_error(err),
+        cx,
+    )
 }
 
 pub fn incognito_state(subtitle: &str, cx: &App) -> Div {
-    div()
-        .size_full()
-        .p_6()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .child(empty_state("incognito", "You're incognito", crate::i18n::t(subtitle), cx))
-                .child(
-                    pill("incognito-off-page", Some("incognito"), "Turn off Incognito", cx)
-                        .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx)),
-                ),
-        )
+    div().size_full().p_6().child(
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(empty_state(
+                "incognito",
+                "You're incognito",
+                crate::i18n::t(subtitle),
+                cx,
+            ))
+            .child(
+                pill(
+                    "incognito-off-page",
+                    Some("incognito"),
+                    "Turn off Incognito",
+                    cx,
+                )
+                .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx)),
+            ),
+    )
 }
 
 /// One readable line instead of raw HTTP bodies or error chains.
@@ -396,11 +490,23 @@ pub fn friendly_error(err: &str) -> String {
     match status {
         Some(404) => return t("This page isn't available.").into(),
         Some(429) => return t("YouTube is rate limiting requests. Try again in a minute.").into(),
-        Some(s) if (400..500).contains(&s) => return tf!("YouTube rejected the request (HTTP {0}).", s),
+        Some(s) if (400..500).contains(&s) => {
+            return tf!("YouTube rejected the request (HTTP {0}).", s);
+        }
         Some(s) if s >= 500 => return tf!("YouTube had a problem (HTTP {0}). Try again.", s),
         _ => {}
     }
-    if ["dns", "timed out", "timeout", "connect", "network", "resolve"].iter().any(|k| lower.contains(k)) {
+    if [
+        "dns",
+        "timed out",
+        "timeout",
+        "connect",
+        "network",
+        "resolve",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
         return t("Couldn't reach YouTube. Check your connection.").into();
     }
     if lower.contains("recording is not available") {
@@ -423,7 +529,11 @@ pub fn friendly_error(err: &str) -> String {
     let line = ["visionOS: ", "Android VR: ", "Innertube: ", "yt-dlp: "]
         .iter()
         .fold(line, |l, p| l.strip_prefix(p).unwrap_or(l));
-    if line.chars().count() > 160 { format!("{}…", line.chars().take(160).collect::<String>()) } else { line.to_string() }
+    if line.chars().count() > 160 {
+        format!("{}…", line.chars().take(160).collect::<String>())
+    } else {
+        line.to_string()
+    }
 }
 
 /// Scale each thumbnail's usual corner radius by the user's selected size.
@@ -443,8 +553,24 @@ pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyEleme
             .rounded_full()
             .object_fit(ObjectFit::Cover)
             .with_fallback({
-                let n = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                move || div().size_full().rounded_full().bg(rgb(0x5c6bc0)).flex().items_center().justify_center().text_color(white()).child(n.clone()).into_any_element()
+                let n = name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                move || {
+                    div()
+                        .size_full()
+                        .rounded_full()
+                        .bg(rgb(0x5c6bc0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(white())
+                        .child(n.clone())
+                        .into_any_element()
+                }
             })
             .into_any_element(),
         _ => div()
@@ -456,7 +582,13 @@ pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyEleme
             .items_center()
             .justify_center()
             .text_color(p.text)
-            .child(name.chars().next().unwrap_or('?').to_uppercase().to_string())
+            .child(
+                name.chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string(),
+            )
             .into_any_element(),
     }
 }
@@ -471,14 +603,16 @@ pub fn copy_text_to_clipboard(text: String, cx: &mut App) {
     toast(cx, crate::i18n::t("Copied to clipboard"));
 }
 
-/// The Stream Tube app logo.
+/// The DreamTube app logo.
 /// The logo, in the current accent colour.
 pub fn logo(size: Pixels) -> Img {
     let accent = app_icon::icon_accent(crate::store::settings_snapshot().accent);
-    img(SharedString::from(format!("brand/logo-{accent:06x}.svg"))).size(size).flex_none()
+    img(SharedString::from(format!("brand/logo-{accent:06x}.svg")))
+        .size(size)
+        .flex_none()
 }
 
-/// "Stream Tube" wordmark next to the logo.
+/// "DreamTube" wordmark next to the logo.
 pub fn wordmark(cx: &App) -> Div {
     let p = pal(cx);
     div()
@@ -487,7 +621,7 @@ pub fn wordmark(cx: &App) -> Div {
         .gap(px(5.))
         .text_lg()
         .font_weight(FontWeight::BOLD)
-        .child(div().text_color(p.text).child("Stream"))
+        .child(div().text_color(p.text).child("Dream"))
         .child(div().text_color(p.accent).child("Tube"))
 }
 

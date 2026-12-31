@@ -4,16 +4,23 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-/// Turns a `streamtube:` link back into the YouTube URL it wraps.
-/// Accepts `streamtube://open?url=<encoded>`, `streamtube:https://…` and
-/// `streamtube://www.youtube.com/watch?v=…`; anything else is returned unchanged.
+/// Turns a `dreamtube:` (or legacy `streamtube:`) link back into the YouTube URL it wraps.
+/// Accepts `dreamtube://open?url=<encoded>`, `dreamtube:https://…` and
+/// `dreamtube://www.youtube.com/watch?v=…` (and `streamtube:` equivalents); anything else is returned unchanged.
 pub fn normalize(arg: &str) -> String {
     let a = arg.trim().trim_matches('"');
-    let Some(rest) = a.strip_prefix("streamtube:").or_else(|| a.strip_prefix("STREAMTUBE:")) else {
+    let rest = if a.len() >= 10 && a[..10].eq_ignore_ascii_case("dreamtube:") {
+        &a[10..]
+    } else if a.len() >= 11 && a[..11].eq_ignore_ascii_case("streamtube:") {
+        &a[11..]
+    } else {
         return a.to_string();
     };
     let rest = rest.trim_start_matches('/');
-    if let Some(q) = rest.strip_prefix("open?").or_else(|| rest.strip_prefix("open/?")) {
+    if let Some(q) = rest
+        .strip_prefix("open?")
+        .or_else(|| rest.strip_prefix("open/?"))
+    {
         if let Some(u) = q.split('&').find_map(|kv| kv.strip_prefix("url=")) {
             return crate::api::http::urldecode(u);
         }
@@ -35,16 +42,26 @@ fn port_file() -> std::path::PathBuf {
 
 /// Whether another copy of the app is running, going by the file it wrote at start.
 pub fn other_instance_running() -> bool {
-    let Ok(s) = std::fs::read_to_string(port_file()) else { return false };
-    let pid = s.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok());
+    let Ok(s) = std::fs::read_to_string(port_file()) else {
+        return false;
+    };
+    let pid = s
+        .split_whitespace()
+        .nth(1)
+        .and_then(|p| p.parse::<u32>().ok());
     pid.is_some_and(|p| p != std::process::id() && process_alive(p))
 }
 
 /// Hands `arg` to an already running instance. True when one took it (this process should exit).
 pub fn forward_to_running(arg: &str) -> bool {
-    let Ok(s) = std::fs::read_to_string(port_file()) else { return false };
+    let Ok(s) = std::fs::read_to_string(port_file()) else {
+        return false;
+    };
     let mut parts = s.split_whitespace();
-    let (Some(port), pid) = (parts.next().and_then(|p| p.parse::<u16>().ok()), parts.next().and_then(|p| p.parse::<u32>().ok())) else {
+    let (Some(port), pid) = (
+        parts.next().and_then(|p| p.parse::<u16>().ok()),
+        parts.next().and_then(|p| p.parse::<u32>().ok()),
+    ) else {
         return false;
     };
     // the running instance only takes links that carry the secret from this file
@@ -55,7 +72,9 @@ pub fn forward_to_running(arg: &str) -> bool {
         return false;
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else { return false };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+        return false;
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
     #[cfg(windows)]
     if let Some(pid) = pid {
@@ -68,36 +87,57 @@ pub fn forward_to_running(arg: &str) -> bool {
     }
     #[cfg(not(windows))]
     let _ = pid;
-    if stream.write_all(format!("STREAMTUBE {token} {}\n", arg.replace('\n', " ")).as_bytes()).is_err() {
+    if stream
+        .write_all(format!("DREAMTUBE {token} {}\n", arg.replace('\n', " ")).as_bytes())
+        .is_err()
+    {
         return false;
     }
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).is_ok() && reply.trim() == "ok"
 }
 
-/// Makes `streamtube://` links open this app when nothing handles them yet (the
+/// Makes `dreamtube://` (and legacy `streamtube://`) links open this app when nothing handles them yet (the
 /// portable zip; the installer registers them itself). Runs in the background.
 pub fn register_scheme() {
     #[cfg(windows)]
     std::thread::spawn(|| {
         use std::process::Command;
-        let Ok(exe) = std::env::current_exe() else { return };
-        let key = r"HKCU\Software\Classes\streamtube";
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
         let reg = |args: &[&str]| {
             let mut c = Command::new("reg");
             c.args(args);
             crate::api::streams::hide_window(&mut c);
             c.output().map(|o| o.status.success()).unwrap_or(false)
         };
-        if reg(&["query", &format!(r"{key}\shell\open\command"), "/ve"]) {
-            return; // registered already (by the installer or an earlier run)
-        }
         let exe = exe.to_string_lossy();
         let cmd = format!("\"{exe}\" \"%1\"");
-        let _ = reg(&["add", key, "/ve", "/d", "URL:Stream Tube", "/f"])
-            && reg(&["add", key, "/v", "URL Protocol", "/d", "", "/f"])
-            && reg(&["add", &format!(r"{key}\DefaultIcon"), "/ve", "/d", &format!("{exe},0"), "/f"])
-            && reg(&["add", &format!(r"{key}\shell\open\command"), "/ve", "/d", &cmd, "/f"]);
+        for scheme in ["dreamtube", "streamtube"] {
+            let key = format!(r"HKCU\Software\Classes\{scheme}");
+            if reg(&["query", &format!(r"{key}\shell\open\command"), "/ve"]) {
+                continue; // registered already (by the installer or an earlier run)
+            }
+            let _ = reg(&["add", &key, "/ve", "/d", "URL:DreamTube", "/f"])
+                && reg(&["add", &key, "/v", "URL Protocol", "/d", "", "/f"])
+                && reg(&[
+                    "add",
+                    &format!(r"{key}\DefaultIcon"),
+                    "/ve",
+                    "/d",
+                    &format!("{exe},0"),
+                    "/f",
+                ])
+                && reg(&[
+                    "add",
+                    &format!(r"{key}\shell\open\command"),
+                    "/ve",
+                    "/d",
+                    &cmd,
+                    "/f",
+                ]);
+        }
     });
 }
 
@@ -127,7 +167,8 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        std::path::Path::new(&format!("/proc/{pid}")).exists() || !std::path::Path::new("/proc/self").exists()
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+            || !std::path::Path::new("/proc/self").exists()
     }
 }
 
@@ -138,7 +179,11 @@ pub fn listen() -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
     // Any local process can reach a loopback port, so a link is only taken with this
     // secret. It lives in the profile folder, which only this user can read.
     let token = new_token();
-    std::fs::write(port_file(), format!("{port} {} {token}", std::process::id())).ok()?;
+    std::fs::write(
+        port_file(),
+        format!("{port} {} {token}", std::process::id()),
+    )
+    .ok()?;
     let (tx, rx) = futures::channel::mpsc::unbounded();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -150,7 +195,9 @@ pub fn listen() -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
                 continue;
             }
             // only our own launches speak this, and know the secret
-            let Some(arg) = parse_request(&line, &token) else { continue };
+            let Some(arg) = parse_request(&line, &token) else {
+                continue;
+            };
             let _ = (&stream).write_all(b"ok\n");
             if tx.unbounded_send(arg.to_string()).is_err() {
                 break;
@@ -161,7 +208,10 @@ pub fn listen() -> Option<futures::channel::mpsc::UnboundedReceiver<String>> {
 }
 
 fn parse_request<'a>(line: &'a str, token: &str) -> Option<&'a str> {
-    let payload = line.trim_end_matches(['\r', '\n']).strip_prefix("STREAMTUBE ")?;
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let payload = trimmed
+        .strip_prefix("DREAMTUBE ")
+        .or_else(|| trimmed.strip_prefix("STREAMTUBE "))?;
     check_token(payload, token)
 }
 
@@ -169,13 +219,20 @@ fn parse_request<'a>(line: &'a str, token: &str) -> Option<&'a str> {
 fn new_token() -> String {
     use rand::Rng;
     let mut rng = rand::rng();
-    (0..32).map(|_| format!("{:02x}", rng.random::<u8>())).collect()
+    (0..32)
+        .map(|_| format!("{:02x}", rng.random::<u8>()))
+        .collect()
 }
 
 /// The link after "<token> " when the token matches (compared in constant time).
 fn check_token<'a>(rest: &'a str, token: &str) -> Option<&'a str> {
     let (given, arg) = rest.split_once(' ')?;
-    let same = given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    let same = given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
     same.then_some(arg)
 }
 
@@ -187,17 +244,29 @@ mod tests {
     fn links_need_the_token() {
         let token = super::new_token();
         assert_eq!(token.len(), 64);
-        assert_eq!(super::check_token(&format!("{token} https://youtu.be/abc"), &token), Some("https://youtu.be/abc"));
+        assert_eq!(
+            super::check_token(&format!("{token} https://youtu.be/abc"), &token),
+            Some("https://youtu.be/abc")
+        );
         assert_eq!(super::check_token("https://youtu.be/abc", &token), None);
-        assert_eq!(super::check_token(&format!("{} https://youtu.be/abc", "0".repeat(64)), &token), None);
+        assert_eq!(
+            super::check_token(&format!("{} https://youtu.be/abc", "0".repeat(64)), &token),
+            None
+        );
         assert_ne!(super::new_token(), token);
     }
 
     #[test]
     fn launch_without_a_url_is_forwarded_to_the_running_instance() {
         let token = super::new_token();
-        assert_eq!(super::parse_request(&format!("STREAMTUBE {token} \n"), &token), Some(""));
-        assert_eq!(super::parse_request(&format!("STREAMTUBE {token}\n"), &token), None);
+        assert_eq!(
+            super::parse_request(&format!("STREAMTUBE {token} \n"), &token),
+            Some("")
+        );
+        assert_eq!(
+            super::parse_request(&format!("STREAMTUBE {token}\n"), &token),
+            None
+        );
     }
 
     #[test]
@@ -208,10 +277,58 @@ mod tests {
 
     #[test]
     fn scheme_links() {
-        assert_eq!(normalize("streamtube://open?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dabc"), "https://www.youtube.com/watch?v=abc");
-        assert_eq!(normalize("streamtube:https://youtu.be/abc"), "https://youtu.be/abc");
-        assert_eq!(normalize("streamtube://https:/youtu.be/abc"), "https://youtu.be/abc");
-        assert_eq!(normalize("streamtube://www.youtube.com/watch?v=abc"), "https://www.youtube.com/watch?v=abc");
+        assert_eq!(
+            normalize("dreamtube://open?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dabc"),
+            "https://www.youtube.com/watch?v=abc"
+        );
+        assert_eq!(
+            normalize("DREAMTUBE:https://youtu.be/abc"),
+            "https://youtu.be/abc"
+        );
+        assert_eq!(
+            normalize("dreamtube://https:/youtu.be/abc"),
+            "https://youtu.be/abc"
+        );
+        assert_eq!(
+            normalize("dreamtube://www.youtube.com/watch?v=abc"),
+            "https://www.youtube.com/watch?v=abc"
+        );
+        assert_eq!(
+            normalize("streamtube://open?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dabc"),
+            "https://www.youtube.com/watch?v=abc"
+        );
+        assert_eq!(
+            normalize("streamtube:https://youtu.be/abc"),
+            "https://youtu.be/abc"
+        );
+        assert_eq!(
+            normalize("streamtube://https:/youtu.be/abc"),
+            "https://youtu.be/abc"
+        );
+        assert_eq!(
+            normalize("streamtube://www.youtube.com/watch?v=abc"),
+            "https://www.youtube.com/watch?v=abc"
+        );
         assert_eq!(normalize("https://youtu.be/abc"), "https://youtu.be/abc");
+    }
+
+    #[test]
+    fn dreamtube_and_legacy_streamtube_schemes() {
+        let token = super::new_token();
+        assert_eq!(
+            super::parse_request(&format!("DREAMTUBE {token} https://youtu.be/abc\n"), &token),
+            Some("https://youtu.be/abc")
+        );
+        assert_eq!(
+            super::parse_request(
+                &format!("STREAMTUBE {token} https://youtu.be/abc\n"),
+                &token
+            ),
+            Some("https://youtu.be/abc")
+        );
+        assert_eq!(
+            super::parse_request(&format!("OTHER {token} https://youtu.be/abc\n"), &token),
+            None
+        );
     }
 }

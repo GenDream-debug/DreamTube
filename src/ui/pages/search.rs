@@ -18,10 +18,19 @@ pub struct SearchPage {
     more_failed: bool,
     last_load_more_top: usize,
     scroll: ListState,
+    pending_scroll_restore: Option<(usize, f32)>,
     rows: Arc<Vec<SearchRow>>,
     rows_settings: Option<Arc<store::Settings>>,
     row_geometry: (Pixels, Pixels),
     serial: u64,
+    load_task: Option<Task<()>>,
+    load_cancel: crate::api::http::CancelToken,
+}
+
+impl Drop for SearchPage {
+    fn drop(&mut self) {
+        self.load_cancel.cancel();
+    }
 }
 
 #[derive(PartialEq)]
@@ -57,13 +66,42 @@ impl SearchPage {
             more_failed: false,
             last_load_more_top: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(240.)),
+            pending_scroll_restore: None,
             rows: Arc::default(),
             rows_settings: None,
             row_geometry: (px(0.), px(0.)),
             serial: 0,
+            load_task: None,
+            load_cancel: crate::api::http::CancelToken::new(),
         };
         s.load(cx);
         s
+    }
+
+    pub fn scroll_position(&self) -> SavedScroll {
+        let top = self.scroll.logical_scroll_top();
+        SavedScroll::List(top.item_ix, f32::from(top.offset_in_item))
+    }
+
+    pub fn restore_scroll_position(
+        &mut self,
+        pos: SavedScroll,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SavedScroll::List(item_ix, off) = pos else {
+            return;
+        };
+        if !self.rows.is_empty() {
+            self.scroll.scroll_to(ListOffset {
+                item_ix: item_ix.min(self.rows.len().saturating_sub(1)),
+                offset_in_item: px(off),
+            });
+            self.pending_scroll_restore = None;
+        } else {
+            self.pending_scroll_restore = Some((item_ix, off));
+        }
+        cx.notify();
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -77,9 +115,22 @@ impl SearchPage {
         self.rows_settings = None;
         self.serial += 1;
         let serial = self.serial;
+        self.load_cancel.cancel();
+        let cancel = crate::api::http::CancelToken::new();
+        self.load_cancel = cancel.clone();
         let (q, f) = (self.query.clone(), self.filter);
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::search(&q, &f)).await;
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let res = blocking(move || {
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                let p = innertube::search(&q, &f)?;
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                Ok(p)
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if this.serial != serial {
                     return;
@@ -91,12 +142,12 @@ impl SearchPage {
                         this.items = Load::Ready(Arc::new(items));
                         this.continuation = p.continuation;
                     }
+                    Err(e) if e.to_string().contains("cancelled") => return,
                     Err(e) => this.items = Load::Error(e.to_string()),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -123,7 +174,9 @@ impl SearchPage {
                         if let Some(items) = this.items.ready_mut() {
                             append_results(Arc::make_mut(items), p.items);
                         }
-                        this.continuation = p.continuation.filter(|next| this.continuation.as_ref() != Some(next));
+                        this.continuation = p
+                            .continuation
+                            .filter(|next| this.continuation.as_ref() != Some(next));
                         this.rows_settings = None;
                     }
                     Err(_) => this.more_failed = true,
@@ -139,7 +192,11 @@ impl SearchPage {
         let Some(items) = self.items.ready() else {
             return false;
         };
-        if self.rows_settings.as_ref().is_some_and(|current| Arc::ptr_eq(current, settings)) {
+        if self
+            .rows_settings
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, settings))
+        {
             return false;
         }
 
@@ -176,21 +233,46 @@ impl SearchPage {
         if old_count != rows.len() {
             self.scroll.splice(shared..old_count, rows.len() - shared);
         }
-        if let Some(first_changed) = self.rows.iter().zip(&rows).position(|(old, new)| old != new) {
+        if let Some(first_changed) = self
+            .rows
+            .iter()
+            .zip(&rows)
+            .position(|(old, new)| old != new)
+        {
             self.scroll.remeasure_items(first_changed..shared);
         }
         self.rows = Arc::new(rows);
+        if let Some((item_ix, off)) = self.pending_scroll_restore.take() {
+            if !self.rows.is_empty() {
+                self.scroll.scroll_to(ListOffset {
+                    item_ix: item_ix.min(self.rows.len() - 1),
+                    offset_in_item: px(off),
+                });
+            }
+        }
         true
     }
 
-    fn filter_group(&self, title: &str, options: &[(&str, u8)], current: u8, set: fn(&mut SearchFilter, u8), cx: &mut Context<Self>) -> Div {
+    fn filter_group(
+        &self,
+        title: &str,
+        options: &[(&str, u8)],
+        current: u8,
+        set: fn(&mut SearchFilter, u8),
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = pal(cx);
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(150.))
-            .child(div().pb_3().mb_2().border_b_1().border_color(p.border).text_xs().font_weight(FontWeight::BOLD).text_color(p.text).child(t(title).to_uppercase()));
+        let mut col = div().flex().flex_col().flex_1().min_w(px(150.)).child(
+            div()
+                .pb_3()
+                .mb_2()
+                .border_b_1()
+                .border_color(p.border)
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.text)
+                .child(t(title).to_uppercase()),
+        );
         for (label, v) in options {
             let v = *v;
             let active = current == v && v != 0;
@@ -214,7 +296,13 @@ impl SearchPage {
         col
     }
 
-    fn feature(&self, label: &str, on: bool, toggle: fn(&mut SearchFilter), cx: &mut Context<Self>) -> Stateful<Div> {
+    fn feature(
+        &self,
+        label: &str,
+        on: bool,
+        toggle: fn(&mut SearchFilter),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let p = pal(cx);
         div()
             .id(SharedString::from(format!("feat-{label}")))
@@ -237,7 +325,11 @@ impl Render for SearchPage {
         let p = pal(cx);
         let available = content_width(cx);
         let width = available.min(px(1280.));
-        let thumb_w = if width < px(900.) { px(240.).min(width * 0.45) } else { px(360.) };
+        let thumb_w = if width < px(900.) {
+            px(240.).min(width * 0.45)
+        } else {
+            px(360.)
+        };
         let rows_changed = self.sync_rows(&store::settings_snapshot());
         let geometry = (available, window.rem_size());
         let resized = self.row_geometry != geometry;
@@ -275,21 +367,39 @@ impl Render for SearchPage {
             .pb_2()
             .child(
                 div().flex().flex_wrap().gap_2().children(
-                    [("All", 0u8), ("Videos", 1), ("Channels", 2), ("Playlists", 3), ("Movies", 4)].into_iter().map(|(l, k)| {
-                        chip(SharedString::from(format!("t-{l}")), t(l), f.kind == k, cx).on_click(cx.listener(move |this, _, _, cx| {
-                            this.filter.kind = k;
-                            this.load(cx);
-                        }))
+                    [
+                        ("All", 0u8),
+                        ("Videos", 1),
+                        ("Channels", 2),
+                        ("Playlists", 3),
+                        ("Movies", 4),
+                    ]
+                    .into_iter()
+                    .map(|(l, k)| {
+                        chip(SharedString::from(format!("t-{l}")), t(l), f.kind == k, cx).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.filter.kind = k;
+                                this.load(cx);
+                            }),
+                        )
                     }),
                 ),
             )
             .child(
-                pill("filters", Some("sliders-horizontal"), if f.is_default() { "Filters" } else { "Filters (active)" }, cx).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.show_filters ^= true;
-                        cx.notify();
-                    }),
-                ),
+                pill(
+                    "filters",
+                    Some("sliders-horizontal"),
+                    if f.is_default() {
+                        "Filters"
+                    } else {
+                        "Filters (active)"
+                    },
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_filters ^= true;
+                    cx.notify();
+                })),
             );
         let filters = self.show_filters.then(|| {
             div()
@@ -300,24 +410,83 @@ impl Render for SearchPage {
                 .mb_4()
                 .rounded_xl()
                 .bg(p.surface)
-                .child(self.filter_group("Upload date", &[("Last hour", 1), ("Today", 2), ("This week", 3), ("This month", 4), ("This year", 5)], f.date, |f, v| f.date = v, cx))
-                .child(self.filter_group("Type", &[("Video", 1), ("Channel", 2), ("Playlist", 3), ("Movie", 4)], f.kind, |f, v| f.kind = v, cx))
-                .child(self.filter_group("Duration", &[("Under 4 minutes", 1), ("4 - 20 minutes", 3), ("Over 20 minutes", 2)], f.duration, |f, v| f.duration = v, cx))
+                .child(self.filter_group(
+                    "Upload date",
+                    &[
+                        ("Last hour", 1),
+                        ("Today", 2),
+                        ("This week", 3),
+                        ("This month", 4),
+                        ("This year", 5),
+                    ],
+                    f.date,
+                    |f, v| f.date = v,
+                    cx,
+                ))
+                .child(self.filter_group(
+                    "Type",
+                    &[("Video", 1), ("Channel", 2), ("Playlist", 3), ("Movie", 4)],
+                    f.kind,
+                    |f, v| f.kind = v,
+                    cx,
+                ))
+                .child(self.filter_group(
+                    "Duration",
+                    &[
+                        ("Under 4 minutes", 1),
+                        ("4 - 20 minutes", 3),
+                        ("Over 20 minutes", 2),
+                    ],
+                    f.duration,
+                    |f, v| f.duration = v,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w(px(150.))
-                        .child(div().pb_3().mb_2().border_b_1().border_color(p.border).text_xs().font_weight(FontWeight::BOLD).text_color(p.text).child(t("FEATURES")))
+                        .child(
+                            div()
+                                .pb_3()
+                                .mb_2()
+                                .border_b_1()
+                                .border_color(p.border)
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child(t("FEATURES")),
+                        )
                         .child(self.feature("Live", f.live, |f| f.live ^= true, cx))
                         .child(self.feature("4K", f.four_k, |f| f.four_k ^= true, cx))
                         .child(self.feature("HD", f.hd, |f| f.hd ^= true, cx))
-                        .child(self.feature("Subtitles/CC", f.subtitles, |f| f.subtitles ^= true, cx))
-                        .child(self.feature("Creative Commons", f.creative_commons, |f| f.creative_commons ^= true, cx))
+                        .child(self.feature(
+                            "Subtitles/CC",
+                            f.subtitles,
+                            |f| f.subtitles ^= true,
+                            cx,
+                        ))
+                        .child(self.feature(
+                            "Creative Commons",
+                            f.creative_commons,
+                            |f| f.creative_commons ^= true,
+                            cx,
+                        ))
                         .child(self.feature("HDR", f.hdr, |f| f.hdr ^= true, cx)),
                 )
-                .child(self.filter_group("Sort by", &[("Relevance", 0), ("Upload date", 2), ("View count", 3), ("Rating", 1)], f.sort, |f, v| f.sort = v, cx))
+                .child(self.filter_group(
+                    "Sort by",
+                    &[
+                        ("Relevance", 0),
+                        ("Upload date", 2),
+                        ("View count", 3),
+                        ("Rating", 1),
+                    ],
+                    f.sort,
+                    |f, v| f.sort = v,
+                    cx,
+                ))
         });
         let controls = div()
             .id("search-controls")
@@ -326,7 +495,12 @@ impl Render for SearchPage {
             .overflow_y_scroll()
             .px_6()
             .pt_4()
-            .child(div().flex().justify_center().child(div().w(width).child(header).children(filters)));
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .child(div().w(width).child(header).children(filters)),
+            );
         let body = match &self.items {
             Load::Loading => spinner(cx).into_any_element(),
             Load::Error(e) => error_state(e, cx).into_any_element(),
@@ -351,28 +525,56 @@ impl Render for SearchPage {
                             .border_t_1()
                             .border_b_1()
                             .border_color(p.border)
-                            .child(div().flex().items_center().gap_2().child(icon("zap").text_color(p.accent)).child(section_title("Shorts", cx)))
-                            .child(div().flex().gap_4().overflow_hidden().children(
-                                indices.iter().filter_map(|&index| items[index].as_video()).map(|video| shorts_card(video, px(190.), cx)),
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon("zap").text_color(p.accent))
+                                    .child(section_title("Shorts", cx)),
+                            )
+                            .child(
+                                div().flex().gap_4().overflow_hidden().children(
+                                    indices
+                                        .iter()
+                                        .filter_map(|&index| items[index].as_video())
+                                        .map(|video| shorts_card(video, px(190.), cx)),
+                                ),
+                            )
                             .into_any_element(),
-                        SearchRow::Empty => empty_state("search-x", "No results found", t("Try different keywords or remove filters"), cx).into_any_element(),
+                        SearchRow::Empty => empty_state(
+                            "search-x",
+                            "No results found",
+                            t("Try different keywords or remove filters"),
+                            cx,
+                        )
+                        .into_any_element(),
                         SearchRow::More if loading_more => spinner(cx).into_any_element(),
                         SearchRow::More => {
                             let page = page.clone();
                             let label = if more_failed { "Retry" } else { "Show more" };
-                            div().flex().justify_center().py_4().child(
-                                pill("search-more", None, label, cx)
-                                    .tab_index(0)
-                                    .focus(move |style| style.bg(p.hover))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = page.update(cx, Self::load_more);
-                                    }),
-                            ).into_any_element()
+                            div()
+                                .flex()
+                                .justify_center()
+                                .py_4()
+                                .child(
+                                    pill("search-more", None, label, cx)
+                                        .tab_index(0)
+                                        .focus(move |style| style.bg(p.hover))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = page.update(cx, Self::load_more);
+                                        }),
+                                )
+                                .into_any_element()
                         }
                     };
                     // full width, so the results column sits in the middle on wide windows
-                    div().w_full().flex().justify_center().child(div().w(width).pb_4().child(element)).into_any_element()
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(div().w(width).pb_4().child(element))
+                        .into_any_element()
                 })
                 .absolute()
                 .inset_0()
@@ -382,7 +584,13 @@ impl Render for SearchPage {
             }
         };
         div().size_full().flex().flex_col().child(controls).child(
-            div().relative().flex_1().min_h_0().child(scroll_viewport("search-scroll", &self.scroll, body, window, cx)),
+            div().relative().flex_1().min_h_0().child(scroll_viewport(
+                "search-scroll",
+                &self.scroll,
+                body,
+                window,
+                cx,
+            )),
         )
     }
 }
@@ -394,10 +602,18 @@ mod tests {
 
     #[test]
     fn keeps_search_rank_when_pages_repeat_results() {
-        let video = |id: &str| Item::Video(VideoItem { id: id.into(), ..Default::default() });
+        let video = |id: &str| {
+            Item::Video(VideoItem {
+                id: id.into(),
+                ..Default::default()
+            })
+        };
         let mut results = vec![video("first")];
 
-        append_results(&mut results, vec![video("first"), video("new"), video("new"), video("last")]);
+        append_results(
+            &mut results,
+            vec![video("first"), video("new"), video("new"), video("last")],
+        );
 
         assert_eq!(results, [video("first"), video("new"), video("last")]);
     }

@@ -1,6 +1,6 @@
 use crate::api::innertube;
-use crate::i18n::{t, tf};
 use crate::api::types::*;
+use crate::i18n::{t, tf};
 use crate::store;
 use crate::ui::app::{MenuItem, open_menu};
 use crate::ui::cards::*;
@@ -18,12 +18,21 @@ pub struct ChannelPage {
     continuation: Option<String>,
     loading_more: bool,
     scroll: ScrollHandle,
+    pending_scroll_restore: Option<f32>,
     search: Entity<InputState>,
     searching: Option<String>,
     serial: u64,
+    request_task: Option<Task<()>>,
+    request_cancel: crate::api::http::CancelToken,
     /// the channel description is shown in full
     about_open: bool,
     _sub: Subscription,
+}
+
+impl Drop for ChannelPage {
+    fn drop(&mut self) {
+        self.request_cancel.cancel();
+    }
 }
 
 #[derive(Clone)]
@@ -34,19 +43,33 @@ struct ChannelPage0 {
 }
 
 /// Tabs shown, by kind (see ChannelTab::kind), so channels work in every content language.
-const WANTED_TABS: &[&str] = &["featured", "videos", "shorts", "streams", "podcasts", "releases", "playlists", "courses", "shows"];
+const WANTED_TABS: &[&str] = &[
+    "featured",
+    "videos",
+    "shorts",
+    "streams",
+    "podcasts",
+    "releases",
+    "playlists",
+    "courses",
+    "shows",
+];
 
 impl ChannelPage {
     pub fn new(id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search channel")));
-        let sub = cx.subscribe_in(&search, window, |this: &mut Self, st, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                let q = st.read(cx).value().to_string();
-                if !q.trim().is_empty() {
-                    this.search_channel(q, cx);
+        let sub = cx.subscribe_in(
+            &search,
+            window,
+            |this: &mut Self, st, ev: &InputEvent, _, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let q = st.read(cx).value().to_string();
+                    if !q.trim().is_empty() {
+                        this.search_channel(q, cx);
+                    }
                 }
-            }
-        });
+            },
+        );
         let mut s = Self {
             id,
             data: Load::Loading,
@@ -56,9 +79,12 @@ impl ChannelPage {
             continuation: None,
             loading_more: false,
             scroll: ScrollHandle::new(),
+            pending_scroll_restore: None,
             search,
             searching: None,
             serial: 0,
+            request_task: None,
+            request_cancel: crate::api::http::CancelToken::new(),
             about_open: false,
             _sub: sub,
         };
@@ -70,7 +96,8 @@ impl ChannelPage {
         let id = self.id.clone();
         cx.spawn(async move |this, cx| {
             // Videos tab first (most useful), header comes with it
-            let res = blocking(move || innertube::channel(&id, Some(crate::feed::VIDEOS_TAB))).await;
+            let res =
+                blocking(move || innertube::channel(&id, Some(crate::feed::VIDEOS_TAB))).await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(cp) => {
@@ -78,7 +105,9 @@ impl ChannelPage {
                             .tabs
                             .into_iter()
                             .filter(|t| WANTED_TABS.contains(&t.kind.as_str()))
-                            .filter(|t| !(store::settings_snapshot().hide_shorts && t.kind == "shorts"))
+                            .filter(|t| {
+                                !(store::settings_snapshot().hide_shorts && t.kind == "shorts")
+                            })
                             .collect();
                         this.tab = tabs.iter().position(|t| t.kind == "videos").unwrap_or(0);
                         this.tab_items = Load::Ready(cp.page.items);
@@ -88,7 +117,11 @@ impl ChannelPage {
                         if !crate::incognito::active() && store::is_subscribed(&cp.info.id) {
                             store::subscribe(&cp.info.id, &cp.info.name, cp.info.avatar.as_deref());
                         }
-                        this.data = Load::Ready(ChannelPage0 { info: cp.info, banner: cp.banner, tabs });
+                        this.data = Load::Ready(ChannelPage0 {
+                            info: cp.info,
+                            banner: cp.banner,
+                            tabs,
+                        });
                     }
                     Err(e) => this.data = Load::Error(e.to_string()),
                 }
@@ -100,7 +133,9 @@ impl ChannelPage {
 
     fn select_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(d) = self.data.ready() else { return };
-        let Some(t) = d.tabs.get(idx).cloned() else { return };
+        let Some(t) = d.tabs.get(idx).cloned() else {
+            return;
+        };
         self.tab = idx;
         self.searching = None;
         self.tab_items = Load::Loading;
@@ -108,9 +143,22 @@ impl ChannelPage {
         self.continuation = None;
         self.serial += 1;
         let serial = self.serial;
+        self.request_cancel.cancel();
+        let cancel = crate::api::http::CancelToken::new();
+        self.request_cancel = cancel.clone();
         let id = self.id.clone();
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::channel(&id, t.params.as_deref())).await;
+        self.request_task = Some(cx.spawn(async move |this, cx| {
+            let res = blocking(move || {
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                let cp = innertube::channel(&id, t.params.as_deref())?;
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                Ok(cp)
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if this.serial != serial {
                     return;
@@ -121,18 +169,25 @@ impl ChannelPage {
                         this.continuation = cp.page.continuation;
                         this.sort_chips = cp.sort_chips;
                     }
+                    Err(e) if e.to_string().contains("cancelled") => return,
                     Err(e) => this.tab_items = Load::Error(e.to_string()),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
     /// Reloads the tab sorted by the chip at `idx`.
     fn select_sort(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(token) = self.sort_chips.get(idx).filter(|c| !c.selected).map(|c| c.token.clone()) else { return };
+        let Some(token) = self
+            .sort_chips
+            .get(idx)
+            .filter(|c| !c.selected)
+            .map(|c| c.token.clone())
+        else {
+            return;
+        };
         for (i, c) in self.sort_chips.iter_mut().enumerate() {
             c.selected = i == idx;
         }
@@ -140,9 +195,22 @@ impl ChannelPage {
         self.continuation = None;
         self.serial += 1;
         let serial = self.serial;
+        self.request_cancel.cancel();
+        let cancel = crate::api::http::CancelToken::new();
+        self.request_cancel = cancel.clone();
         let info = self.data.ready().map(|d| d.info.clone());
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::browse_continue(&token)).await;
+        self.request_task = Some(cx.spawn(async move |this, cx| {
+            let res = blocking(move || {
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                let p = innertube::browse_continue(&token)?;
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                Ok(p)
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if this.serial != serial {
                     return;
@@ -165,12 +233,12 @@ impl ChannelPage {
                         this.tab_items = Load::Ready(p.items);
                         this.continuation = p.continuation;
                     }
+                    Err(e) if e.to_string().contains("cancelled") => return,
                     Err(e) => this.tab_items = Load::Error(e.to_string()),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -180,9 +248,22 @@ impl ChannelPage {
         self.continuation = None;
         self.serial += 1;
         let serial = self.serial;
+        self.request_cancel.cancel();
+        let cancel = crate::api::http::CancelToken::new();
+        self.request_cancel = cancel.clone();
         let id = self.id.clone();
-        cx.spawn(async move |this, cx| {
-            let res = blocking(move || innertube::channel_search(&id, &q)).await;
+        self.request_task = Some(cx.spawn(async move |this, cx| {
+            let res = blocking(move || {
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                let p = innertube::channel_search(&id, &q)?;
+                if cancel.is_cancelled() {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                Ok(p)
+            })
+            .await;
             let _ = this.update(cx, |this, cx| {
                 if this.serial != serial {
                     return;
@@ -192,12 +273,12 @@ impl ChannelPage {
                         this.tab_items = Load::Ready(p.items);
                         this.continuation = p.continuation;
                     }
+                    Err(e) if e.to_string().contains("cancelled") => return,
                     Err(e) => this.tab_items = Load::Error(e.to_string()),
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -235,6 +316,22 @@ impl ChannelPage {
         })
         .detach();
     }
+    pub fn scroll_position(&self) -> SavedScroll {
+        SavedScroll::Offset(f32::from(self.scroll.offset().y))
+    }
+
+    pub fn restore_scroll_position(
+        &mut self,
+        pos: SavedScroll,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let SavedScroll::Offset(y) = pos {
+            self.scroll.set_offset(point(px(0.), px(y)));
+            self.pending_scroll_restore = Some(y);
+            cx.notify();
+        }
+    }
 }
 
 impl Render for ChannelPage {
@@ -242,13 +339,37 @@ impl Render for ChannelPage {
         localize_placeholder(&self.search, "Search channel", window, cx);
         let p = pal(cx);
         let has_more = self.continuation.is_some();
-        maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| this.load_more(cx));
+        maybe_load_more(
+            &self.scroll,
+            &mut self.loading_more,
+            has_more,
+            cx,
+            |this, cx| this.load_more(cx),
+        );
         let width = content_width(cx).min(px(1284.));
         let d = match &self.data {
-            Load::Loading => return page_scroll("ch-scroll", &self.scroll).child(spinner(cx)).into_any_element(),
-            Load::Error(e) => return page_scroll("ch-scroll", &self.scroll).child(error_state(e, cx)).into_any_element(),
+            Load::Loading => {
+                return page_scroll("ch-scroll", &self.scroll)
+                    .child(spinner(cx))
+                    .into_any_element();
+            }
+            Load::Error(e) => {
+                return page_scroll("ch-scroll", &self.scroll)
+                    .child(error_state(e, cx))
+                    .into_any_element();
+            }
             Load::Ready(d) => d.clone(),
         };
+        if matches!(self.tab_items, Load::Ready(_))
+            && let Some(y) = self.pending_scroll_restore
+        {
+            let max_y = f32::from(self.scroll.max_offset().y);
+            if max_y > 0.0 || y == 0.0 {
+                self.pending_scroll_restore = None;
+                self.scroll
+                    .set_offset(point(px(0.), px(y.clamp(-max_y.max(0.0), 0.0))));
+            }
+        }
         let s = store::settings_snapshot();
         let subscribed = store::is_subscribed(&d.info.id);
         let speed = store::channel_speed(&d.info.id);
@@ -258,7 +379,20 @@ impl Render for ChannelPage {
             .flex_col()
             .gap_4()
             .when_some(d.banner.clone(), |el, b| {
-                el.child(div().w_full().h(width / 6.2).rounded_2xl().overflow_hidden().bg(p.surface).child(img(SharedString::from(b)).size_full().rounded_2xl().object_fit(ObjectFit::Cover)))
+                el.child(
+                    div()
+                        .w_full()
+                        .h(width / 6.2)
+                        .rounded_2xl()
+                        .overflow_hidden()
+                        .bg(p.surface)
+                        .child(
+                            img(SharedString::from(b))
+                                .size_full()
+                                .rounded_2xl()
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                )
             })
             .child(
                 div()
@@ -273,75 +407,136 @@ impl Render for ChannelPage {
                             .flex_col()
                             .gap_2()
                             .flex_1()
-                            .child(selectable_text(SharedString::from(format!("ch-name-{}", d.info.id)), d.info.name.clone()).text_3xl().font_weight(FontWeight::BOLD).text_color(p.text))
+                            .child(
+                                selectable_text(
+                                    SharedString::from(format!("ch-name-{}", d.info.id)),
+                                    d.info.name.clone(),
+                                )
+                                .text_3xl()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text),
+                            )
                             .child(
                                 selectable_text(
                                     SharedString::from(format!("ch-meta-{}", d.info.id)),
-                                    [d.info.handle.clone(), d.info.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), d.info.video_count_text.clone()]
-                                        .into_iter()
-                                        .flatten()
-                                        .collect::<Vec<_>>()
-                                        .join(" • "),
+                                    [
+                                        d.info.handle.clone(),
+                                        d.info.subscribers_text.clone().filter(|_| {
+                                            !store::settings_snapshot().hide_subscriber_counts
+                                        }),
+                                        d.info.video_count_text.clone(),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect::<Vec<_>>()
+                                    .join(" • "),
                                 )
                                 .text_sm()
                                 .text_color(p.text2),
                             )
-                            .when_some(d.info.description.clone().filter(|x| !x.trim().is_empty()), |el, desc| {
-                                // two lines unless opened: some channels write pages here
-                                let short = clamp_text(desc.trim(), 2, 180);
-                                let long = short.is_some();
-                                let open = self.about_open;
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .max_w(px(700.))
-                                        .child(div().text_sm().text_color(p.text2).child(if open || !long {
-                                            rich_text("ch-about", desc.trim().to_string(), cx)
-                                        } else {
-                                            selectable_text(SharedString::from(format!("ch-about-short-{}", d.info.id)), short.unwrap_or_default()).into_any_element()
-                                        }))
-                                        .when(long, |d| {
-                                            d.child(
-                                                div()
-                                                    .id("ch-about-more")
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .cursor_pointer()
-                                                    .child(if open { t("Show less") } else { t("Show more") })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.about_open ^= true;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
-                                )
-                            })
+                            .when_some(
+                                d.info.description.clone().filter(|x| !x.trim().is_empty()),
+                                |el, desc| {
+                                    // two lines unless opened: some channels write pages here
+                                    let short = clamp_text(desc.trim(), 2, 180);
+                                    let long = short.is_some();
+                                    let open = self.about_open;
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .max_w(px(700.))
+                                            .child(div().text_sm().text_color(p.text2).child(
+                                                if open || !long {
+                                                    rich_text(
+                                                        "ch-about",
+                                                        desc.trim().to_string(),
+                                                        cx,
+                                                    )
+                                                } else {
+                                                    selectable_text(
+                                                        SharedString::from(format!(
+                                                            "ch-about-short-{}",
+                                                            d.info.id
+                                                        )),
+                                                        short.unwrap_or_default(),
+                                                    )
+                                                    .into_any_element()
+                                                },
+                                            ))
+                                            .when(long, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("ch-about-more")
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .cursor_pointer()
+                                                        .child(if open {
+                                                            t("Show less")
+                                                        } else {
+                                                            t("Show more")
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.about_open ^= true;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                },
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .gap_2()
                                     .pt_2()
-                                    .child(subscribe_button("ch-sub".into(), &d.info, subscribed, cx))
-                                    .when_some(speed, |el, sp| el.child(pill("ch-speed", Some("gauge"), tf!("{0}x speed", sp), cx)))
-                                    .child(pill("ch-more", Some("ellipsis"), "", cx).w_9().px_0().justify_center().on_click(move |ev, window, cx| {
-                                        // the channel's menu, as on its cards, plus what only its page knows
-                                        let mut items = channel_menu_items(&info2);
-                                        if store::speed_reset_available(&info2.id) {
-                                            let id = info2.id.clone();
-                                            items.push(MenuItem::new("gauge", t("Reset remembered speed"), move |_, cx| {
-                                                store::clear_channel_speed(&id);
-                                                cx.refresh_windows();
-                                            }));
-                                        }
-                                        open_menu(ev.position(), items, window, cx);
-                                    })),
+                                    .child(subscribe_button(
+                                        "ch-sub".into(),
+                                        &d.info,
+                                        subscribed,
+                                        cx,
+                                    ))
+                                    .when_some(speed, |el, sp| {
+                                        el.child(pill(
+                                            "ch-speed",
+                                            Some("gauge"),
+                                            tf!("{0}x speed", sp),
+                                            cx,
+                                        ))
+                                    })
+                                    .child(
+                                        pill("ch-more", Some("ellipsis"), "", cx)
+                                            .w_9()
+                                            .px_0()
+                                            .justify_center()
+                                            .on_click(move |ev, window, cx| {
+                                                // the channel's menu, as on its cards, plus what only its page knows
+                                                let mut items = channel_menu_items(&info2);
+                                                if store::speed_reset_available(&info2.id) {
+                                                    let id = info2.id.clone();
+                                                    items.push(MenuItem::new(
+                                                        "gauge",
+                                                        t("Reset remembered speed"),
+                                                        move |_, cx| {
+                                                            store::clear_channel_speed(&id);
+                                                            cx.refresh_windows();
+                                                        },
+                                                    ));
+                                                }
+                                                open_menu(ev.position(), items, window, cx);
+                                            }),
+                                    ),
                             ),
                     ),
             );
-        let mut tabs = div().flex().items_center().gap_6().border_b_1().border_color(p.border);
+        let mut tabs = div()
+            .flex()
+            .items_center()
+            .gap_6()
+            .border_b_1()
+            .border_color(p.border);
         for (i, t) in d.tabs.iter().enumerate() {
             let active = i == self.tab && self.searching.is_none();
             tabs = tabs.child(
@@ -367,7 +562,11 @@ impl Render for ChannelPage {
                 .child(icon("search").size_4().text_color(p.text2))
                 .child(Input::new(&self.search).appearance(false).cleanable(true)),
         );
-        let tab_kind = d.tabs.get(self.tab).map(|t| t.kind.clone()).unwrap_or_default();
+        let tab_kind = d
+            .tabs
+            .get(self.tab)
+            .map(|t| t.kind.clone())
+            .unwrap_or_default();
         let body: AnyElement = match &self.tab_items {
             Load::Loading => spinner(cx).into_any_element(),
             Load::Error(e) => error_state(e, cx).into_any_element(),
@@ -375,20 +574,48 @@ impl Render for ChannelPage {
                 let items: Vec<&Item> = items
                     .iter()
                     .filter(|i| match i {
-                        Item::Video(v) => !store::is_filtered(v, &s) || store::settings_snapshot().blocked_channels.iter().any(|(c, _)| Some(c) == v.channel_id.as_ref()),
+                        Item::Video(v) => {
+                            !store::is_filtered(v, &s)
+                                || store::settings_snapshot()
+                                    .blocked_channels
+                                    .iter()
+                                    .any(|(c, _)| Some(c) == v.channel_id.as_ref())
+                        }
                         // another blocked channel's card goes, like its videos (#267)
                         Item::Channel(c) => !store::is_blocked_channel(&c.id, &s),
                         _ => true,
                     })
                     .collect();
                 if items.is_empty() {
-                    empty_state("video-off", "This channel has no content here", "", cx).into_any_element()
+                    empty_state("video-off", "This channel has no content here", "", cx)
+                        .into_any_element()
                 } else if tab_kind == "shorts" && self.searching.is_none() {
                     let (_, w) = grid_columns(width, 200.0, window.rem_size());
-                    grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
+                    grid(
+                        items
+                            .iter()
+                            .filter_map(|i| i.as_video())
+                            .map(|v| shorts_card(v, w, cx))
+                            .collect(),
+                        width,
+                    )
+                    .into_any_element()
                 } else {
                     let (_, w) = grid_columns(width, 280.0, window.rem_size());
-                    let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
+                    let mut col = div().flex().flex_col().gap_6().child(grid(
+                        items
+                            .iter()
+                            .map(|i| {
+                                grid_item(
+                                    i,
+                                    w,
+                                    tab_kind == "featured" || self.searching.is_some(),
+                                    cx,
+                                )
+                            })
+                            .collect(),
+                        width,
+                    ));
                     if self.loading_more {
                         col = col.child(spinner(cx));
                     }
@@ -398,18 +625,36 @@ impl Render for ChannelPage {
         };
         page_scroll("ch-scroll", &self.scroll)
             .child(
-                div()
-                    .flex()
-                    .justify_center()
-                    .px_6()
-                    .pt_4()
-                    .pb_24()
-                    .child(div().w(width).flex().flex_col().gap_4().child(header).child(tabs).when(self.searching.is_none() && !self.sort_chips.is_empty(), |d| {
-                        d.child(div().flex().gap_3().children(self.sort_chips.iter().enumerate().map(|(i, c)| {
-                            chip(SharedString::from(format!("ch-sort-{i}")), c.title.clone(), c.selected, cx)
-                                .on_click(cx.listener(move |this, _, _, cx| this.select_sort(i, cx)))
-                        })))
-                    }).child(body)),
+                div().flex().justify_center().px_6().pt_4().pb_24().child(
+                    div()
+                        .w(width)
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(header)
+                        .child(tabs)
+                        .when(
+                            self.searching.is_none() && !self.sort_chips.is_empty(),
+                            |d| {
+                                d.child(div().flex().gap_3().children(
+                                    self.sort_chips.iter().enumerate().map(|(i, c)| {
+                                        chip(
+                                            SharedString::from(format!("ch-sort-{i}")),
+                                            c.title.clone(),
+                                            c.selected,
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.select_sort(i, cx)
+                                            }),
+                                        )
+                                    }),
+                                ))
+                            },
+                        )
+                        .child(body),
+                ),
             )
             .into_any_element()
     }

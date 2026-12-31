@@ -25,7 +25,9 @@ pub struct PlaylistPage {
     load_serial: u64,
     load_failed: bool,
     scroll: ScrollHandle,
+    pending_scroll_restore: Option<f32>,
     protected: bool,
+    auto_clean: bool,
     info: Option<PlaylistItem>,
     /// loaded through the signed-in account (continuations go there too)
     authed: bool,
@@ -123,11 +125,30 @@ impl PlaylistPage {
             load_serial: 0,
             load_failed: false,
             scroll: ScrollHandle::new(),
+            pending_scroll_restore: None,
             protected: false,
+            auto_clean: false,
             info: None,
             authed: false,
             filter: None,
             sort: 0,
+        }
+    }
+
+    pub fn scroll_position(&self) -> SavedScroll {
+        SavedScroll::Offset(f32::from(self.scroll.offset().y))
+    }
+
+    pub fn restore_scroll_position(
+        &mut self,
+        pos: SavedScroll,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let SavedScroll::Offset(y) = pos {
+            self.scroll.set_offset(point(px(0.), px(y)));
+            self.pending_scroll_restore = Some(y);
+            cx.notify();
         }
     }
 
@@ -136,6 +157,7 @@ impl PlaylistPage {
             let pl = store::playlists().into_iter().find(|p| p.id == id);
             self.title = pl.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Playlist".into());
             self.protected = pl.as_ref().map(|p| p.protected).unwrap_or(false);
+            self.auto_clean = pl.as_ref().map(|p| p.auto_clean).unwrap_or(false);
             let items = store::playlist_items(id);
             self.count_text = Some(tf!("{0} videos", items.len()));
             self.owner = Some(("You".into(), None));
@@ -471,6 +493,23 @@ impl Render for PlaylistPage {
                     .when(self.is_watch_later(), |d| {
                         d.child(pill("pl-rm-watched", Some("list-x"), "Remove watched", cx).on_click(cx.listener(|this, _, window, cx| this.remove_watched(window, cx))))
                     })
+                    .when_some(local_id, |d, id| {
+                        let ac = self.auto_clean;
+                        d.child(
+                            pill(
+                                "pl-autoclean",
+                                Some(if ac { "square-check" } else { "square" }),
+                                "Auto-clean watched (90%)",
+                                cx,
+                            )
+                            .when(ac, |b| b.bg(p.chip_active_bg).text_color(p.chip_active_fg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                store::playlist_set_auto_clean(id, !ac);
+                                this.reload_local();
+                                cx.notify();
+                            })),
+                        )
+                    })
                     .when_some(local_id.filter(|_| !self.protected), |d, id| {
                         d.child(icon_button("pl-rename", "pencil", cx).bg(p.chip).on_click(cx.listener(move |_, _, window, cx| {
                             prompt_text("Rename playlist", "Name", window, cx, move |name, _, cx| {
@@ -601,6 +640,14 @@ impl Render for PlaylistPage {
                 }
                 if self.loading_more {
                     col = col.child(spinner(cx));
+                }
+                if let Some(y) = self.pending_scroll_restore {
+                    let max_y = f32::from(self.scroll.max_offset().y);
+                    if max_y > 0.0 || y == 0.0 {
+                        self.pending_scroll_restore = None;
+                        self.scroll
+                            .set_offset(point(px(0.), px(y.clamp(-max_y.max(0.0), 0.0))));
+                    }
                 }
                 col.into_any_element()
             }

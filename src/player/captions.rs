@@ -548,14 +548,12 @@ pub(super) fn is_styled(raw: &str) -> bool {
         && lines.take_while(|line| !line.is_empty()).any(|line| line.starts_with("Style:"))
 }
 
-/// Strip source geometry so mpv can wrap captions to fit the window.
-/// Return `None` for unsupported tracks.
-/// Only auto-generated tracks get SmartTube's repeated-line fix for rolling captions.
-pub(super) fn render_webvtt(raw: &str, auto: bool) -> Option<String> {
+fn render_frames(raw: &str, auto: bool) -> Option<Vec<(u64, String)>> {
     let cues = parse_vtt(raw, auto)?;
     let mut frames: Vec<(u64, String)> = if auto {
         // SmartTube's SubtitleView keeps the last cue to avoid overlapping captions.
-        timeline(&cues)?.into_iter()
+        timeline(&cues)?
+            .into_iter()
             .map(|mut f| (f.ms, f.normalized.pop().unwrap_or_default()))
             .collect()
     } else {
@@ -563,10 +561,20 @@ pub(super) fn render_webvtt(raw: &str, auto: bool) -> Option<String> {
     };
     // Join frames that show the same text, such as a rolling caption that did not change.
     frames.dedup_by(|next, kept| next.1 == kept.1);
+    Some(frames)
+}
+
+/// Strip source geometry so mpv can wrap captions to fit the window.
+/// Return `None` for unsupported tracks.
+/// Only auto-generated tracks get SmartTube's repeated-line fix for rolling captions.
+pub(super) fn render_webvtt(raw: &str, auto: bool) -> Option<String> {
+    let frames = render_frames(raw, auto)?;
     let mut out = String::from("WEBVTT\n\n");
     for pair in frames.windows(2) {
         let (start, text) = &pair[0];
-        if text.trim().is_empty() { continue; }
+        if text.trim().is_empty() {
+            continue;
+        }
         let text = wrap_points(&wrap_lines(text));
         writeln!(
             out,
@@ -574,8 +582,95 @@ pub(super) fn render_webvtt(raw: &str, auto: bool) -> Option<String> {
             format_timestamp(*start),
             format_timestamp(pair[1].0),
             escape_payload(&text)
-        ).ok()?;
-        if out.len() > MAX_OUTPUT_BYTES { return None; }
+        )
+        .ok()?;
+        if out.len() > MAX_OUTPUT_BYTES {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Merge two WebVTT subtitle tracks into one dual-line WebVTT timeline.
+/// Primary renders on top; secondary renders underneath in italics.
+pub(super) fn merge_dual_webvtt(
+    primary_raw: &str,
+    primary_auto: bool,
+    secondary_raw: &str,
+    secondary_auto: bool,
+) -> Option<String> {
+    let primary = render_frames(primary_raw, primary_auto)?;
+    let Some(secondary) = render_frames(secondary_raw, secondary_auto).filter(|f| f.len() >= 2)
+    else {
+        return render_webvtt(primary_raw, primary_auto);
+    };
+    let mut ticks = BTreeSet::new();
+    for (ms, _) in &primary {
+        ticks.insert(*ms);
+    }
+    for (ms, _) in &secondary {
+        ticks.insert(*ms);
+    }
+    let times: Vec<u64> = ticks.into_iter().collect();
+    if times.len() < 2 {
+        return Some(String::from("WEBVTT\n\n"));
+    }
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    let mut merged: Vec<(u64, String)> = Vec::with_capacity(times.len());
+    for &t in &times {
+        while pi + 1 < primary.len() && primary[pi + 1].0 <= t {
+            pi += 1;
+        }
+        while si + 1 < secondary.len() && secondary[si + 1].0 <= t {
+            si += 1;
+        }
+        let p_active = primary.first().is_some_and(|f| t >= f.0)
+            && primary.last().is_some_and(|f| t < f.0);
+        let s_active = secondary.first().is_some_and(|f| t >= f.0)
+            && secondary.last().is_some_and(|f| t < f.0);
+        let p_txt = if p_active {
+            primary[pi].1.trim()
+        } else {
+            ""
+        };
+        let s_txt = if s_active {
+            secondary[si].1.trim()
+        } else {
+            ""
+        };
+        let combined = match (p_txt.is_empty(), s_txt.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => escape_payload(&wrap_points(&wrap_lines(p_txt))),
+            (true, false) => format!("<i>{}</i>", escape_payload(&wrap_points(&wrap_lines(s_txt)))),
+            (false, false) => format!(
+                "{}\n<i>{}</i>",
+                escape_payload(&wrap_points(&wrap_lines(p_txt))),
+                escape_payload(&wrap_points(&wrap_lines(s_txt)))
+            ),
+        };
+        if merged.last().is_some_and(|(_, prev)| prev == &combined) {
+            continue;
+        }
+        merged.push((t, combined));
+    }
+    let mut out = String::from("WEBVTT\n\n");
+    for pair in merged.windows(2) {
+        let (start, text) = &pair[0];
+        if text.is_empty() {
+            continue;
+        }
+        writeln!(
+            out,
+            "{} --> {}\n{}\n",
+            format_timestamp(*start),
+            format_timestamp(pair[1].0),
+            text
+        )
+        .ok()?;
+        if out.len() > MAX_OUTPUT_BYTES {
+            return None;
+        }
     }
     Some(out)
 }
@@ -678,5 +773,27 @@ mod tests {
 00:00:00.000 --> 00:00:01.000\nOh\n\n\
 00:00:01.000 --> 00:00:02.000\n, oh\n\n"
         );
+    }
+
+    #[test]
+    fn dual_webvtt_stacks_overlapping_and_staggered_cues_with_escaping() {
+        let primary = "WEBVTT\n\n\
+00:00:00.000 --> 00:00:03.000\nHello &lt;world&gt;\n\n\
+00:00:04.000 --> 00:00:06.000\nSecond\n\n";
+        let secondary = "WEBVTT\n\n\
+00:00:01.000 --> 00:00:05.000\nCiao &amp; mondo\n\n";
+        let merged = super::merge_dual_webvtt(primary, false, secondary, false).unwrap();
+        assert_eq!(
+            merged,
+            "WEBVTT\n\n\
+00:00:00.000 --> 00:00:01.000\nHello &lt;world&gt;\n\n\
+00:00:01.000 --> 00:00:03.000\nHello &lt;world&gt;\n<i>Ciao &amp; mondo</i>\n\n\
+00:00:03.000 --> 00:00:04.000\n<i>Ciao &amp; mondo</i>\n\n\
+00:00:04.000 --> 00:00:05.000\nSecond\n<i>Ciao &amp; mondo</i>\n\n\
+00:00:05.000 --> 00:00:06.000\nSecond\n\n"
+        );
+        // Empty/invalid secondary falls back cleanly to primary-only.
+        let fallback = super::merge_dual_webvtt(primary, false, "not vtt", false).unwrap();
+        assert_eq!(fallback, render_webvtt(primary, false).unwrap());
     }
 }

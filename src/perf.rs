@@ -1,6 +1,6 @@
 //! Lightweight performance counters (enabled with FERROTUBE_PERF=1), printed every 2 s.
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub static MPV_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -24,24 +24,42 @@ pub fn add(c: &AtomicU64, v: u64) {
 }
 
 pub fn init() {
-    if std::env::var("STREAMTUBE_PERF").is_ok() {
+    if std::env::var_os("DREAMTUBE_PERF").is_some() || std::env::var_os("STREAMTUBE_PERF").is_some()
+    {
         ON.store(true, Ordering::Relaxed);
         START.get_or_init(Instant::now);
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let t = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
-            let (mf, mr, uf, uh, vr, ar, pr) =
-                (t(&MPV_FRAMES), t(&MPV_RENDER_US), t(&UI_FRAMES), t(&UI_HANDLE_US), t(&VIEW_RENDERS), t(&APP_RENDERS), t(&PAGE_RENDERS));
-            eprintln!(
-                "[perf] mpv {:.1} fps ({:.2} ms/render) | ui frames {:.1}/s ({:.2} ms/handle) | player renders {:.1}/s | app renders {:.1}/s | page renders {:.1}/s",
-                mf as f64 / 2.0,
-                if mf > 0 { mr as f64 / mf as f64 / 1000.0 } else { 0.0 },
-                uf as f64 / 2.0,
-                if uf > 0 { uh as f64 / uf as f64 / 1000.0 } else { 0.0 },
-                vr as f64 / 2.0,
-                ar as f64 / 2.0,
-                pr as f64 / 2.0,
-            );
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let t = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+                let (mf, mr, uf, uh, vr, ar, pr) = (
+                    t(&MPV_FRAMES),
+                    t(&MPV_RENDER_US),
+                    t(&UI_FRAMES),
+                    t(&UI_HANDLE_US),
+                    t(&VIEW_RENDERS),
+                    t(&APP_RENDERS),
+                    t(&PAGE_RENDERS),
+                );
+                eprintln!(
+                    "[perf] mpv {:.1} fps ({:.2} ms/render) | ui frames {:.1}/s ({:.2} ms/handle) | player renders {:.1}/s | app renders {:.1}/s | page renders {:.1}/s",
+                    mf as f64 / 2.0,
+                    if mf > 0 {
+                        mr as f64 / mf as f64 / 1000.0
+                    } else {
+                        0.0
+                    },
+                    uf as f64 / 2.0,
+                    if uf > 0 {
+                        uh as f64 / uf as f64 / 1000.0
+                    } else {
+                        0.0
+                    },
+                    vr as f64 / 2.0,
+                    ar as f64 / 2.0,
+                    pr as f64 / 2.0,
+                );
+            }
         });
     }
 }
@@ -50,7 +68,22 @@ pub fn init() {
 pub fn mark(what: &str) {
     static T0: OnceLock<Instant> = OnceLock::new();
     let t0 = *T0.get_or_init(Instant::now);
-    if std::env::var_os("STREAMTUBE_PERF").is_some() {
-        eprintln!("[startup] {:>6.1} ms  {what}", t0.elapsed().as_secs_f64() * 1000.0);
+    if std::env::var_os("DREAMTUBE_PERF").is_some() || std::env::var_os("STREAMTUBE_PERF").is_some()
+    {
+        eprintln!(
+            "[startup] {:>6.1} ms  {what}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }
+
+pub static UI_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Driver hints for hybrid laptops. The OS graphics preference still wins.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub static NvOptimusEnablement: u32 = 1;
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;

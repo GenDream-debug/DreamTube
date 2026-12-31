@@ -29,6 +29,7 @@ pub struct HistoryPage {
     yt_loaded_more: bool,
     yt_head: HashSet<String>,
     yt_revision: u64,
+    show_insights: bool,
 }
 
 impl HistoryPage {
@@ -50,6 +51,7 @@ impl HistoryPage {
             yt_loaded_more: false,
             yt_head: HashSet::new(),
             yt_revision: 0,
+            show_insights: false,
         };
         if !crate::incognito::active() {
             refresh_current(cx, true);
@@ -374,7 +376,29 @@ impl Render for HistoryPage {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(section_title(translate("History"), cx).text_3xl())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_title(translate("History"), cx).text_3xl())
+                            .child(
+                                pill(
+                                    "hist-insights",
+                                    Some("bar-chart-2"),
+                                    "Watch insights",
+                                    cx,
+                                )
+                                .when(self.show_insights, |b| {
+                                    b.bg(p.chip_active_bg).text_color(p.chip_active_fg)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_insights = !this.show_insights;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .when(self.show_insights, |d| d.child(render_insights_panel(cx)))
                     .child(tabs)
                     .child(div().flex().gap_8().child(list).child(side)),
             ),
@@ -385,13 +409,20 @@ impl Render for HistoryPage {
 
 pub struct LibraryPage {
     scroll: ScrollHandle,
+    pending_scroll_restore: Option<f32>,
     /// the signed-in account's YouTube playlists
     yt: Option<Load<Vec<crate::api::types::PlaylistItem>>>,
+    show_insights: bool,
 }
 
 impl LibraryPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut s = Self { scroll: ScrollHandle::new(), yt: None };
+        let mut s = Self {
+            scroll: ScrollHandle::new(),
+            pending_scroll_restore: None,
+            yt: None,
+            show_insights: false,
+        };
         if crate::api::auth::signed_in() {
             s.yt = Some(Load::Loading);
             cx.spawn(async move |this, cx| {
@@ -408,10 +439,35 @@ impl LibraryPage {
         }
         s
     }
+
+    pub fn scroll_position(&self) -> SavedScroll {
+        SavedScroll::Offset(f32::from(self.scroll.offset().y))
+    }
+
+    pub fn restore_scroll_position(
+        &mut self,
+        pos: SavedScroll,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let SavedScroll::Offset(y) = pos {
+            self.scroll.set_offset(point(px(0.), px(y)));
+            self.pending_scroll_restore = Some(y);
+            cx.notify();
+        }
+    }
 }
 
 impl Render for LibraryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(y) = self.pending_scroll_restore {
+            let max_y = f32::from(self.scroll.max_offset().y);
+            if max_y > 0.0 || y == 0.0 {
+                self.pending_scroll_restore = None;
+                self.scroll
+                    .set_offset(point(px(0.), px(y.clamp(-max_y.max(0.0), 0.0))));
+            }
+        }
         if crate::incognito::active() {
             return incognito_state("Playlists and history are hidden while Incognito is on.", cx).into_any_element();
         }
@@ -481,6 +537,35 @@ impl Render for LibraryPage {
                 .px_6()
                 .pt_6()
                 .pb_24()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_title(translate("Library"), cx).text_3xl())
+                                .child(
+                                    pill(
+                                        "lib-insights",
+                                        Some("bar-chart-2"),
+                                        "Watch insights",
+                                        cx,
+                                    )
+                                    .when(self.show_insights, |b| {
+                                        b.bg(p.chip_active_bg).text_color(p.chip_active_fg)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_insights = !this.show_insights;
+                                        cx.notify();
+                                    })),
+                                ),
+                        )
+                        .when(self.show_insights, |d| d.child(render_insights_panel(cx))),
+                )
                 .when(!history.is_empty(), |d| {
                     d.child(
                         div()
@@ -520,4 +605,160 @@ impl Render for LibraryPage {
         )
         .into_any_element()
     }
+}
+
+fn format_insight_duration(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    if total >= 3600 {
+        tf!("{0} h {1} min", total / 3600, (total % 3600) / 60)
+    } else if total >= 60 {
+        tf!("{0} min", total / 60)
+    } else {
+        format!("{total} s")
+    }
+}
+
+fn render_insights_panel(cx: &App) -> Div {
+    let p = pal(cx);
+    let ins = store::watch_insights();
+    let stat = |label: &'static str, value: String, sub: Option<String>| {
+        div()
+            .flex_1()
+            .min_w(px(160.))
+            .p_3()
+            .rounded_lg()
+            .bg(p.surface2)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(p.text2).child(translate(label)))
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(p.text)
+                    .child(value),
+            )
+            .when_some(sub, |d, s| d.child(div().text_xs().text_color(p.text3).child(s)))
+    };
+    let mut channels = div().flex().flex_col().gap_1p5();
+    if ins.top_channels.is_empty() {
+        channels = channels.child(
+            div()
+                .text_sm()
+                .text_color(p.text2)
+                .child(translate("Watch videos to see your local insights")),
+        );
+    } else {
+        for (i, (name, count, secs)) in ins.top_channels.iter().enumerate() {
+            channels = channels.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(p.surface2)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w_5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text3)
+                                    .child(format!("{}.", i + 1)),
+                            )
+                            .child(div().truncate().text_sm().text_color(p.text).child(name.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(p.text2)
+                            .child(format!(
+                                "{} · {}",
+                                tf!("{0} videos", *count),
+                                format_insight_duration(*secs)
+                            )),
+                    ),
+            );
+        }
+    }
+    div()
+        .p_4()
+        .rounded_xl()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon("bar-chart-2").size_4().text_color(p.accent))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(translate("Local Watch Insights")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text3)
+                        .child(translate("100% local · Stored only on this device")),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(stat(
+                    "Total watch time",
+                    format_insight_duration(ins.total_watch_secs),
+                    Some(tf!("{0} videos", ins.total_videos)),
+                ))
+                .child(stat(
+                    "Completed videos",
+                    ins.completed_videos.to_string(),
+                    None,
+                ))
+                .child(stat(
+                    "SponsorBlock time saved",
+                    format_insight_duration(ins.sb_saved_secs),
+                    Some(tf!("{0} segments", ins.sb_skipped_segments)),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text2)
+                        .child(translate("Top watched channels")),
+                )
+                .child(channels),
+        )
 }

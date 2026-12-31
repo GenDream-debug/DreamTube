@@ -20,6 +20,10 @@ fn auto_opened(cx: &App) -> bool {
 }
 
 pub struct PipView {
+    #[cfg(windows)]
+    pinned: bool,
+    #[cfg(windows)]
+    opacity: u8,
     view: Entity<PlayerView>,
     player: Entity<Player>,
     focus: FocusHandle,
@@ -30,15 +34,24 @@ pub struct PipView {
 /// Where the window was last: its bounds as GPUI gives them and its display, kept
 /// across openings and restarts.
 const BOUNDS_KEY: &str = "pip_window";
-const DEFAULT_SIZE: Size<Pixels> = Size { width: px(480.), height: px(270.) };
-const MIN_SIZE: Size<Pixels> = Size { width: px(256.), height: px(144.) };
+const DEFAULT_SIZE: Size<Pixels> = Size {
+    width: px(480.),
+    height: px(270.),
+};
+const MIN_SIZE: Size<Pixels> = Size {
+    width: px(256.),
+    height: px(144.),
+};
 
 fn save_bounds(window: &Window, cx: &App) {
     let b = window.bounds();
     if b.size.width < MIN_SIZE.width || b.size.height < MIN_SIZE.height {
         return;
     }
-    let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
+    let display = window
+        .display(cx)
+        .and_then(|d| d.uuid().ok())
+        .map(|id| id.to_string());
     let v = serde_json::json!({
         "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
         "w": f32::from(b.size.width), "h": f32::from(b.size.height),
@@ -57,30 +70,39 @@ fn saved_bounds(cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
         return None;
     }
     let display = match v.get("display").and_then(|d| d.as_str()) {
-        Some(id) => cx.displays().into_iter().find(|d| d.uuid().is_ok_and(|u| u.to_string() == id))?,
+        Some(id) => cx
+            .displays()
+            .into_iter()
+            .find(|d| d.uuid().is_ok_and(|u| u.to_string() == id))?,
         None => cx.primary_display()?,
     };
-    display.bounds().contains(&b.center()).then(|| (b, display.id()))
+    display
+        .bounds()
+        .contains(&b.center())
+        .then(|| (b, display.id()))
+}
+
+/// The bottom right corner of a display.
+fn default_bounds_on(display: &dyn PlatformDisplay) -> Bounds<Pixels> {
+    let size = DEFAULT_SIZE;
+    let b = display.bounds();
+    let origin = point(
+        b.origin.x + b.size.width - size.width - px(24.),
+        b.origin.y + b.size.height - size.height - px(72.),
+    );
+    Bounds::new(origin, size)
 }
 
 /// The bottom right corner of the primary display.
 fn default_bounds(cx: &App) -> Bounds<Pixels> {
-    let size = DEFAULT_SIZE;
-    let origin = cx
-        .primary_display()
-        .map(|d| {
-            let b = d.bounds();
-            point(
-                b.origin.x + b.size.width - size.width - px(24.),
-                b.origin.y + b.size.height - size.height - px(72.),
-            )
-        })
-        .unwrap_or(point(px(80.), px(80.)));
-    Bounds::new(origin, size)
+    cx.primary_display()
+        .map(|d| default_bounds_on(d.as_ref()))
+        .unwrap_or_else(|| Bounds::new(point(px(80.), px(80.)), DEFAULT_SIZE))
 }
 
 pub fn handle(cx: &App) -> Option<AnyWindowHandle> {
-    cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(handle, _)| *handle))
+    cx.try_global::<PipWindow>()
+        .and_then(|p| p.0.as_ref().map(|(handle, _)| *handle))
 }
 
 /// The main app window: any open window that isn't the picture-in-picture one.
@@ -92,7 +114,8 @@ pub fn main_window(cx: &App) -> Option<AnyWindowHandle> {
 }
 
 pub(crate) fn owner(cx: &App) -> Option<Entity<Player>> {
-    cx.try_global::<PipWindow>().and_then(|p| p.0.as_ref().map(|(_, player)| player.clone()))
+    cx.try_global::<PipWindow>()
+        .and_then(|p| p.0.as_ref().map(|(_, player)| player.clone()))
 }
 
 pub fn open(cx: &mut App) {
@@ -138,16 +161,29 @@ fn open_pip(cx: &mut App, take_focus: bool) {
     let active = player(cx);
     if let Some(h) = handle(cx) {
         if owner(cx).as_ref() == Some(&active) {
-            if !take_focus || h.update(cx, |_, window, _| window.activate_window()).is_ok() { return; }
+            if !take_focus
+                || h.update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+            {
+                return;
+            }
         } else {
             let _ = h.update(cx, |_, window, cx| close(window, cx));
         }
     }
-    let (bounds, display_id) = match saved_bounds(cx) {
-        Some((b, display)) => (b, Some(display)),
-        None => (default_bounds(cx), None),
+    let (bounds, display_id) = if let Some(pref) = crate::display::preferred_display(cx) {
+        match saved_bounds(cx) {
+            Some((b, display)) if display == pref.id() => (b, Some(display)),
+            _ => (default_bounds_on(pref.as_ref()), Some(pref.id())),
+        }
+    } else {
+        match saved_bounds(cx) {
+            Some((b, display)) => (b, Some(display)),
+            None => (default_bounds(cx), None),
+        }
     };
     let opts = WindowOptions {
+        app_id: Some("dreamtube".into()),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
         titlebar: None,
@@ -176,12 +212,44 @@ fn open_pip(cx: &mut App, take_focus: bool) {
             // saved a moment after the user stops moving or resizing it (not on every
             // step of a drag), and on close
             let _bounds = cx.observe_window_bounds(window, |this: &mut PipView, window, cx| {
+                let (w, h) = this.player.read(cx).video_size;
+                let ratio = if h > 0. && w > 0. {
+                    (w / h).clamp(0.35, 3.5) as f32
+                } else {
+                    16. / 9.
+                };
                 this.save_bounds = Some(cx.spawn_in(window, async move |_, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
-                    let _ = cx.update(|window, cx| save_bounds(window, cx));
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(300))
+                        .await;
+                    let _ = cx.update(|window, cx| {
+                        let current = window.viewport_size();
+                        let height = current.width / ratio;
+                        if (current.height - height).abs() > px(2.)
+                            && height >= MIN_SIZE.height
+                            && height
+                                <= window
+                                    .display(cx)
+                                    .map(|d| d.bounds().size.height)
+                                    .unwrap_or(current.height)
+                        {
+                            window.resize(size(current.width, height));
+                        }
+                        save_bounds(window, cx);
+                    });
                 }));
             });
-            PipView { view, player: pl, focus, _bounds, save_bounds: None }
+            PipView {
+                #[cfg(windows)]
+                pinned: true,
+                #[cfg(windows)]
+                opacity: 100,
+                view,
+                player: pl,
+                focus,
+                _bounds,
+                save_bounds: None,
+            }
         })
     });
     match res {
@@ -310,10 +378,16 @@ impl PipView {
     /// The main window's playback keys, for when the PiP window has the focus.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
+        let k = super::app::shortcut_key(&ev.keystroke.key);
+        if m.control && m.shift && !m.alt && k == "s" {
+            self.player
+                .update(cx, |pl, cx| pl.copy_frame_to_clipboard(cx));
+            cx.stop_propagation();
+            return;
+        }
         if m.control || m.platform || m.alt {
             return;
         }
-        let k = super::app::shortcut_key(&ev.keystroke.key);
         if k == "escape" {
             close(window, cx);
             return;
@@ -335,7 +409,9 @@ impl PipView {
                 }
                 ("j", false) => pl.seek_by_with_feedback(-10.0, cx),
                 ("l", false) => pl.seek_by_with_feedback(10.0, cx),
-                ("left" | "right", _) => pl.seek_by_with_feedback(if key == "left" { -step } else { step }, cx),
+                ("left" | "right", _) => {
+                    pl.seek_by_with_feedback(if key == "left" { -step } else { step }, cx)
+                }
                 ("up" | "down", _) => {
                     pl.set_volume(pl.volume + if key == "up" { 5.0 } else { -5.0 });
                     pl.show_keyboard_feedback(KeyboardFeedback::Volume(pl.volume), cx);
@@ -355,6 +431,43 @@ impl PipView {
     }
 }
 
+#[cfg(windows)]
+fn pip_style(window: &Window, pin: Option<bool>, opacity: u8) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return false;
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            after: isize,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetWindowLongW(hwnd: isize, key: i32) -> i32;
+        fn SetWindowLongW(hwnd: isize, key: i32, value: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: isize, color: u32, alpha: u8, flags: u32) -> i32;
+    }
+    let hwnd = win.hwnd.get();
+    // SAFETY: the live PiP HWND is borrowed on its UI thread. Keep position,
+    // size and activation unchanged and preserve unrelated extended styles.
+    unsafe {
+        if let Some(top) = pin {
+            return SetWindowPos(hwnd, if top { -1 } else { -2 }, 0, 0, 0, 0, 0x13) != 0;
+        }
+        let style = GetWindowLongW(hwnd, -20);
+        SetWindowLongW(hwnd, -20, style | 0x80000);
+        SetLayeredWindowAttributes(hwnd, 0, (opacity as u16 * 255 / 100) as u8, 2) != 0
+    }
+}
+
 impl Render for PipView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // the player's right-click menu opens here, at the pointer (#280)
@@ -364,7 +477,10 @@ impl Render for PipView {
             .group("pip")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+            )
             .relative()
             .size_full()
             .bg(black())
@@ -387,7 +503,11 @@ impl Render for PipView {
                         linear_color_stop(hsla(0., 0., 0., 0.6), 0.),
                         linear_color_stop(hsla(0., 0., 0., 0.), 1.),
                     ))
-                    .child(div().pl_1().child(crate::player::view::expand_button(self.player.clone())))
+                    .child(
+                        div()
+                            .pl_1()
+                            .child(crate::player::view::expand_button(self.player.clone())),
+                    )
                     .child(
                         div()
                             .id("pip-drag")
@@ -395,6 +515,49 @@ impl Render for PipView {
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     )
+                    .map(|bar| {
+                        #[cfg(windows)]
+                        let bar = bar
+                            .child(
+                                div()
+                                    .id("pin-pip")
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .text_color(if self.pinned {
+                                        white()
+                                    } else {
+                                        hsla(0., 0., 1., 0.55)
+                                    })
+                                    .child(icon("pin").size_4())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if pip_style(window, Some(!this.pinned), 100) {
+                                            this.pinned ^= true;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("alpha-pip")
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(white())
+                                    .child(format!("{}%", self.opacity))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let alpha = match this.opacity {
+                                            100 => 85,
+                                            85 => 70,
+                                            _ => 100,
+                                        };
+                                        if pip_style(window, None, alpha) {
+                                            this.opacity = alpha;
+                                            cx.notify();
+                                        }
+                                    })),
+                            );
+                        bar
+                    })
                     .child(
                         div()
                             .id("pip-close")

@@ -27,5 +27,8 @@ top bar can be dragged from its buttons and search field. It posts
 `SC_MOVE | HTCAPTION` and, when that move loop ends, reports the left-button
 release the loop consumed as a GPUI mouse up.
 
+- `write_image` in `src/clipboard.rs` also publishes a 32-bit bottom-up BGRA `CF_DIB` copy for raster images so Windows apps (MS Paint, Word, Win+V, Discord, Chrome, Telegram) accept pasted frames.
+- `WindowsDragDropHandler` in `src/window.rs` also accepts dragged URLs (`UniformResourceLocatorW` / `CF_UNICODETEXT`) alongside `CF_HDROP`, forwarding them as `ExternalPaths`.
+
 Every change is marked with "Stream Tube patch". Drop this folder and the
 `[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.

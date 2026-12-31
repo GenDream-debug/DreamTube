@@ -1,4 +1,8 @@
 fn main() {
+    #[cfg(all(windows, target_env = "msvc"))]
+    for hint in ["NvOptimusEnablement", "AmdPowerXpressRequestHighPerformance"] {
+        println!("cargo:rustc-link-arg=/EXPORT:{hint},DATA");
+    }
     // application icon (resource id 1 is what the window and taskbar use)
     #[cfg(windows)]
     {

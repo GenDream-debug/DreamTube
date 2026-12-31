@@ -157,7 +157,7 @@ mod display {
                 Version: 0,
                 Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
                 Reason: REASON_CONTEXT_0 {
-                    SimpleReasonString: PWSTR(w!("Stream Tube video playback").as_ptr().cast_mut()),
+                    SimpleReasonString: PWSTR(w!("DreamTube video playback").as_ptr().cast_mut()),
                 },
             };
             // The API reads the reason string during creation. The owned handle
@@ -255,7 +255,7 @@ mod display {
         pub(super) fn new() -> Result<Self> {
             let assertion_type = CfString::from_cstr(c"PreventUserIdleDisplaySleep")
                 .ok_or_else(|| anyhow::anyhow!("CFStringCreateWithCString failed for type"))?;
-            let assertion_name = CfString::from_cstr(c"Stream Tube video playback")
+            let assertion_name = CfString::from_cstr(c"DreamTube video playback")
                 .ok_or_else(|| anyhow::anyhow!("CFStringCreateWithCString failed for name"))?;
             let mut id: IOPMAssertionID = 0;
             let rc = unsafe {
@@ -285,7 +285,11 @@ mod display {
 #[cfg(target_os = "linux")]
 fn apply(s: &mut IdleState) {
     let pip = if s.pip_playing { s.pip } else { None };
-    let main = if s.visible_main_playing() { s.main } else { None };
+    let main = if s.visible_main_playing() {
+        s.main
+    } else {
+        None
+    };
     let active = pip.or(main);
     let active = match active {
         Some(WindowTarget::Wayland(surface)) => surface,

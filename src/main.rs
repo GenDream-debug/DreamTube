@@ -39,10 +39,13 @@ fn saved_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
         if w >= 640.0 && h >= 400.0 {
             let b = Bounds::new(point(px(f("x")), px(f("y"))), size(px(w), px(h)));
             let saved_display = v.get("display").and_then(|d| d.as_str());
-            let display = cx.displays().into_iter()
+            let display = cx
+                .displays()
+                .into_iter()
                 .filter(|d| d.bounds().intersects(&b))
                 .max_by_key(|d| {
-                    let matches_saved = saved_display.is_some_and(|saved| d.uuid().is_ok_and(|id| id.to_string() == saved));
+                    let matches_saved = saved_display
+                        .is_some_and(|saved| d.uuid().is_ok_and(|id| id.to_string() == saved));
                     (d.bounds().contains(&b.center()), matches_saved)
                 });
             if let Some(display) = display {
@@ -79,7 +82,10 @@ pub fn save_window_bounds(window: &Window, cx: &App) {
     if b.size.width <= px(0.) || b.size.height <= px(0.) {
         return;
     }
-    let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
+    let display = window
+        .display(cx)
+        .and_then(|d| d.uuid().ok())
+        .map(|id| id.to_string());
     let v = serde_json::json!({
         "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
         "w": f32::from(b.size.width), "h": f32::from(b.size.height),
@@ -97,11 +103,15 @@ pub(crate) fn flush_watch_history(cx: &mut App) {
         return;
     }
     cx.set_global(WatchHistoryFlushed);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    store::flush_settings();
     player::controller::player(cx).update(cx, |p, _| p.finish_playback_history());
+    store::flush_history(deadline.saturating_duration_since(std::time::Instant::now()));
     // The network worker does not depend on the UI thread. GPUI only allows
     // 200 ms for async quit handlers, so wait here with a bounded exit delay.
     if let Some(pending) = api::web::pending_reports() {
-        if pending.recv_timeout(std::time::Duration::from_secs(2)).is_err() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if pending.recv_timeout(remaining).is_err() {
             eprintln!("streamtube: YouTube watch reports did not finish before exit");
         }
     }
@@ -123,7 +133,7 @@ fn main() {
         return;
     }
     store::init();
-    api::web::sweep_cookie_files();
+    std::thread::spawn(api::web::sweep_cookie_files);
     perf::mark("store");
     display::choose();
     perf::mark("display");
@@ -147,11 +157,11 @@ fn main() {
             let opts = WindowOptions {
                 // Without this the Wayland/X11 window has no identity, so docks and
                 // taskbars can't match it to streamtube.desktop (StartupWMClass).
-                app_id: Some("streamtube".into()),
+                app_id: Some("dreamtube".into()),
                 window_bounds: Some(window_bounds),
                 display_id,
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Stream Tube".into()),
+                    title: Some("DreamTube".into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
@@ -169,7 +179,10 @@ fn main() {
             gpui_kit::open_window(opts, cx, |window, cx| {
                 ui::apply_theme(Some(window), cx);
                 #[cfg(windows)]
-                media_controls::init(window, cx);
+                {
+                    tray::init(cx);
+                    media_controls::init(window, cx);
+                }
                 #[cfg(target_os = "linux")]
                 mpris::init(cx);
                 let app = cx.new(|cx| ui::app::AppView::new(window, cx));

@@ -41,7 +41,8 @@ enum Emit {
 /// (video ids contain `-`, which object paths don't allow).
 fn track_id(video: &str) -> OwnedObjectPath {
     let hex: String = video.bytes().map(|b| format!("{b:02x}")).collect();
-    OwnedObjectPath::try_from(format!("/org/streamtube/video/v{hex}")).expect("hex is a valid object path element")
+    OwnedObjectPath::try_from(format!("/org/streamtube/video/v{hex}"))
+        .expect("hex is a valid object path element")
 }
 
 fn owned<'a>(v: impl Into<Value<'a>>) -> Option<OwnedValue> {
@@ -77,7 +78,7 @@ impl Root {
 
     #[zbus(property(emits_changed_signal = "const"))]
     fn identity(&self) -> &str {
-        "Stream Tube"
+        "DreamTube"
     }
 
     /// packaging/linux/streamtube.desktop; the widgets take the app's icon from it.
@@ -148,7 +149,11 @@ impl Player {
     /// To `position` microseconds, if `track_id` is still the current video.
     fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
         let ok = self.with(|s| {
-            s.is_some_and(|s| s.can_seek() && *self::track_id(&s.id) == track_id && (0..=(s.duration * US) as i64).contains(&position))
+            s.is_some_and(|s| {
+                s.can_seek()
+                    && *self::track_id(&s.id) == track_id
+                    && (0..=(s.duration * US) as i64).contains(&position)
+            })
         });
         if ok {
             self.command(Command::Seek(position as f64 / US));
@@ -156,7 +161,9 @@ impl Player {
     }
 
     fn open_uri(&self, _uri: &str) -> fdo::Result<()> {
-        Err(fdo::Error::NotSupported("Stream Tube doesn't open URIs over MPRIS".into()))
+        Err(fdo::Error::NotSupported(
+            "DreamTube doesn't open URIs over MPRIS".into(),
+        ))
     }
 
     #[zbus(signal)]
@@ -189,7 +196,9 @@ impl Player {
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
         let shared = self.shared.lock();
-        let Some(s) = &shared.snapshot else { return HashMap::new() };
+        let Some(s) = &shared.snapshot else {
+            return HashMap::new();
+        };
         let mut m = HashMap::new();
         let mut put = |k: &str, v: Option<OwnedValue>| {
             if let Some(v) = v {
@@ -199,7 +208,10 @@ impl Player {
         put("mpris:trackid", owned(track_id(&s.id)));
         put("xesam:title", owned(s.title.as_str()));
         put("xesam:artist", owned(vec![s.channel.as_str()]));
-        put("xesam:url", owned(format!("https://www.youtube.com/watch?v={}", s.id)));
+        put(
+            "xesam:url",
+            owned(format!("https://www.youtube.com/watch?v={}", s.id)),
+        );
         if s.duration > 0.0 {
             put("mpris:length", owned((s.duration * US) as i64));
         }
@@ -220,7 +232,11 @@ impl Player {
         let shared = self.shared.lock();
         let Some(s) = &shared.snapshot else { return 0 };
         let at = shared.clock.position(s.rate);
-        let at = if s.duration > 0.0 { at.clamp(0.0, s.duration) } else { at.max(0.0) };
+        let at = if s.duration > 0.0 {
+            at.clamp(0.0, s.duration)
+        } else {
+            at.max(0.0)
+        };
         (at * US) as i64
     }
 
@@ -257,7 +273,11 @@ impl Player {
 
 /// Puts the player on the session bus. If another instance holds the name, this
 /// one takes a per-process name, as the specification allows.
-async fn serve(shared: SharedRef, send: mpsc::UnboundedSender<Command>, name: &str) -> zbus::Result<(Connection, InterfaceRef<Player>)> {
+async fn serve(
+    shared: SharedRef,
+    send: mpsc::UnboundedSender<Command>,
+    name: &str,
+) -> zbus::Result<(Connection, InterfaceRef<Player>)> {
     let build = |name: String| {
         let (shared, send) = (shared.clone(), send.clone());
         async move {
@@ -320,24 +340,26 @@ pub(crate) fn init(cx: &mut App) {
 
     let bus_shared = shared.clone();
     // the bus side runs on its own thread; zbus drives its I/O there
-    let bus = move || futures::executor::block_on(async move {
-        let player = match serve(bus_shared, send, NAME).await {
-            Ok((conn, player)) => {
-                // the connection lives as long as the app
-                std::mem::forget(conn);
-                player
+    let bus = move || {
+        futures::executor::block_on(async move {
+            let player = match serve(bus_shared, send, NAME).await {
+                Ok((conn, player)) => {
+                    // the connection lives as long as the app
+                    std::mem::forget(conn);
+                    player
+                }
+                Err(e) => {
+                    eprintln!("[mpris] not on the session bus: {e}");
+                    return;
+                }
+            };
+            while let Some(what) = to_emit.next().await {
+                if let Err(e) = emit(&player, what).await {
+                    eprintln!("[mpris] {e}");
+                }
             }
-            Err(e) => {
-                eprintln!("[mpris] not on the session bus: {e}");
-                return;
-            }
-        };
-        while let Some(what) = to_emit.next().await {
-            if let Err(e) = emit(&player, what).await {
-                eprintln!("[mpris] {e}");
-            }
-        }
-    });
+        })
+    };
     if let Err(e) = std::thread::Builder::new().name("mpris".into()).spawn(bus) {
         eprintln!("[mpris] {e}");
     }
@@ -390,7 +412,10 @@ mod tests {
 
     #[test]
     fn track_ids_are_object_paths() {
-        assert_eq!(track_id("dQw4w9WgXcQ").as_str(), "/org/streamtube/video/v6451773477395767586351");
+        assert_eq!(
+            track_id("dQw4w9WgXcQ").as_str(),
+            "/org/streamtube/video/v6451773477395767586351"
+        );
         assert!(track_id("a-_b").as_str().ends_with("/v612d5f62"));
     }
 
@@ -422,12 +447,25 @@ mod tests {
             let (_conn, player) = serve(shared.clone(), send, &name).await.unwrap();
 
             let client = Connection::session().await.unwrap();
-            let proxy = Proxy::new(&client, name.as_str(), PATH, "org.mpris.MediaPlayer2.Player").await.unwrap();
+            let proxy = Proxy::new(
+                &client,
+                name.as_str(),
+                PATH,
+                "org.mpris.MediaPlayer2.Player",
+            )
+            .await
+            .unwrap();
             let status: String = proxy.get_property("PlaybackStatus").await.unwrap();
             assert_eq!(status, "Playing");
             let meta: HashMap<String, OwnedValue> = proxy.get_property("Metadata").await.unwrap();
-            assert_eq!(String::try_from(meta["xesam:title"].clone()).unwrap(), "Never Gonna Give You Up");
-            assert_eq!(i64::try_from(meta["mpris:length"].clone()).unwrap(), 213_000_000);
+            assert_eq!(
+                String::try_from(meta["xesam:title"].clone()).unwrap(),
+                "Never Gonna Give You Up"
+            );
+            assert_eq!(
+                i64::try_from(meta["mpris:length"].clone()).unwrap(),
+                213_000_000
+            );
             let position: i64 = proxy.get_property("Position").await.unwrap();
             assert!((42_000_000..43_000_000).contains(&position), "{position}");
             assert!(proxy.get_property::<bool>("CanGoNext").await.unwrap());
@@ -435,13 +473,30 @@ mod tests {
             proxy.call_method("PlayPause", &()).await.unwrap();
             proxy.call_method("Next", &()).await.unwrap();
             proxy.call_method("Seek", &(-10_000_000i64)).await.unwrap();
-            proxy.call_method("SetPosition", &(track_id("dQw4w9WgXcQ"), 100_000_000i64)).await.unwrap();
+            proxy
+                .call_method("SetPosition", &(track_id("dQw4w9WgXcQ"), 100_000_000i64))
+                .await
+                .unwrap();
             // a stale track id is ignored
-            proxy.call_method("SetPosition", &(track_id("other"), 5_000_000i64)).await.unwrap();
-            let root = Proxy::new(&client, name.as_str(), PATH, "org.mpris.MediaPlayer2").await.unwrap();
+            proxy
+                .call_method("SetPosition", &(track_id("other"), 5_000_000i64))
+                .await
+                .unwrap();
+            let root = Proxy::new(&client, name.as_str(), PATH, "org.mpris.MediaPlayer2")
+                .await
+                .unwrap();
             root.call_method("Raise", &()).await.unwrap();
             let got: Vec<Command> = (&mut received).take(5).collect().await;
-            assert_eq!(got, [Command::Toggle, Command::Next, Command::SeekBy(-10.0), Command::Seek(100.0), Command::Raise]);
+            assert_eq!(
+                got,
+                [
+                    Command::Toggle,
+                    Command::Next,
+                    Command::SeekBy(-10.0),
+                    Command::Seek(100.0),
+                    Command::Raise
+                ]
+            );
 
             // property changes reach listeners
             let mut changes = zbus::fdo::PropertiesProxy::builder(&client)
@@ -459,8 +514,14 @@ mod tests {
             emit(&player, Emit::Changed).await.unwrap();
             let change = changes.next().await.unwrap();
             let args = change.args().unwrap();
-            assert_eq!(args.interface_name.as_str(), "org.mpris.MediaPlayer2.Player");
-            assert_eq!(String::try_from(args.changed_properties["PlaybackStatus"].clone()).unwrap(), "Paused");
+            assert_eq!(
+                args.interface_name.as_str(),
+                "org.mpris.MediaPlayer2.Player"
+            );
+            assert_eq!(
+                String::try_from(args.changed_properties["PlaybackStatus"].clone()).unwrap(),
+                "Paused"
+            );
         });
     }
 }

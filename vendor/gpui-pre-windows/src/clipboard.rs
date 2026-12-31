@@ -216,7 +216,50 @@ fn write_image(item: &Image) -> Result<()> {
             set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
     }
+
+    // Stream Tube patch: also write a 32-bit BGRA CF_DIB so MS Paint, Word, Win+V,
+    // Discord, Chrome, and Telegram can all paste copied video frames.
+    if item.format != ImageFormat::Svg {
+        if let Some(dib_bytes) = convert_to_dib(item.bytes(), item.format) {
+            let _ = set_clipboard_bytes(&dib_bytes, CF_DIB.0 as u32);
+        }
+    }
     Ok(())
+}
+
+// Stream Tube patch: encode raster image bytes into a 32-bit bottom-up BGRA CF_DIB.
+fn convert_to_dib(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
+    let img_format = gpui_to_image_format(format)?;
+    let rgba = image::load_from_memory_with_format(bytes, img_format)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pixel_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..h).rev() {
+        let row_start = (y as usize) * (w as usize) * 4;
+        for px in rgba.as_raw()[row_start..row_start + (w as usize) * 4].chunks_exact(4) {
+            dib.push(px[2]); // B
+            dib.push(px[1]); // G
+            dib.push(px[0]); // R
+            dib.push(px[3]); // A
+        }
+    }
+    Some(dib)
 }
 
 fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
