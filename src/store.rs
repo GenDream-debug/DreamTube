@@ -55,6 +55,8 @@ pub struct Settings {
     pub accent: u32,
     pub start_page: String,
     pub minimize_to_tray: bool,
+    /// start the app when Windows starts (an entry under HKCU\...\Run)
+    pub start_with_windows: bool,
     pub grid_columns: u32,
     pub up_next_thumbnail_width: u32,
     // Region
@@ -74,6 +76,8 @@ pub struct Settings {
     /// open picture-in-picture when the main window loses focus while a video plays,
     /// and close it again when the window gets it back (like Chrome)
     pub auto_pip: bool,
+    /// show the mini player when the watch page's video is scrolled off screen
+    pub scroll_mini_player: bool,
     pub default_quality: u32,
     pub codec_pref: String,
     pub default_speed: f64,
@@ -84,12 +88,16 @@ pub struct Settings {
     pub autoplay_next: bool,
     pub resume_playback: bool,
     pub volume: f64,
-    pub hwdec: bool,
+    /// libmpv `hwdec`: "auto" (direct where supported), "auto-copy" or "no"
+    #[serde(default = "default_hwdec", deserialize_with = "deserialize_hwdec")]
+    pub hwdec: String,
     /// render video at its native size instead of downscaling it to the player
     pub full_resolution: bool,
     pub audio_only: bool,
     pub captions_enabled: bool,
     pub captions_lang: String,
+    /// language YouTube translates the chosen caption track into ("" = off)
+    pub caption_translate: String,
     pub loop_video: bool,
     pub seek_step: f64,
     // SponsorBlock / DeArrow / RYD
@@ -209,6 +217,16 @@ pub struct Settings {
     pub feed_group_by_day: bool,
     /// audio equalizer preset ("flat", "bass", "voice", "treble", "warm")
     pub eq_preset: String,
+    /// buffer about 20 minutes ahead instead of 40 seconds
+    pub read_ahead: bool,
+    /// picture look from the player's Picture panel ("normal", a preset, or "custom")
+    pub picture_preset: String,
+    /// brightness, tint hue, tint strength and an unused slot, used when custom
+    pub picture_adjust: [i32; 4],
+    /// the speed button on the player bar
+    pub speed_button: bool,
+    /// the Picture button on the player bar
+    pub picture_button: bool,
     /// turn loud videos down to YouTube's static loudness reference
     pub normalize_volume: bool,
     #[serde(default)]
@@ -337,6 +355,39 @@ pub fn set_gaming_mode_cap(s: &mut Settings, cap: String) {
     }
 }
 
+fn default_hwdec() -> String {
+    "auto-copy".into()
+}
+
+/// The value passed to mpv's `hwdec`; an unknown stored value falls back to
+/// auto-copy, the mode that worked on the widest range of GPUs.
+pub(crate) fn hwdec_value(mode: &str) -> &str {
+    match mode {
+        "auto" | "auto-copy" | "no" => mode,
+        _ => "auto-copy",
+    }
+}
+
+/// Older settings stored a boolean (`true` = auto-copy, `false` = no). Accept both
+/// so an update keeps the choice instead of resetting it (#593).
+fn deserialize_hwdec<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Enabled(bool),
+        Mode(String),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Enabled(true) => "auto-copy".into(),
+        Stored::Enabled(false) => "no".into(),
+        Stored::Mode(mode) if matches!(mode.as_str(), "auto" | "auto-copy" | "no") => mode,
+        Stored::Mode(_) => default_hwdec(),
+    })
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let mut sb = HashMap::new();
@@ -356,6 +407,7 @@ impl Default for Settings {
             accent: 0xff0033,
             start_page: "home".into(),
             minimize_to_tray: false,
+            start_with_windows: false,
             grid_columns: 0,
             up_next_thumbnail_width: DEFAULT_UP_NEXT_THUMBNAIL_WIDTH,
             region: "US".into(),
@@ -369,6 +421,7 @@ impl Default for Settings {
             theater_full_height: false,
             pip_always_on_top: false,
             auto_pip: false,
+            scroll_mini_player: true,
             default_quality: 1080,
             codec_pref: "vp9".into(),
             default_speed: 1.0,
@@ -378,11 +431,12 @@ impl Default for Settings {
             autoplay_next: true,
             resume_playback: true,
             volume: 80.0,
-            hwdec: true,
+            hwdec: default_hwdec(),
             full_resolution: false,
             audio_only: false,
             captions_enabled: false,
             captions_lang: "en".into(),
+            caption_translate: String::new(),
             loop_video: false,
             seek_step: 5.0,
             sponsorblock: true,
@@ -426,6 +480,11 @@ impl Default for Settings {
             feed_group_by_day: true,
             show_player_title: false,
             eq_preset: "flat".into(),
+            read_ahead: false,
+            picture_preset: "normal".into(),
+            picture_adjust: [0; 4],
+            speed_button: false,
+            picture_button: false,
             normalize_volume: false,
             night_audio: false,
             volume_boost: false,
@@ -609,6 +668,9 @@ fn normalize_settings(s: &mut Settings) {
     if s.gaming_mode && s.gaming_mode_prev.is_none() {
         s.gaming_mode = false;
     }
+    if !matches!(s.hwdec.as_str(), "auto" | "auto-copy" | "no") {
+        s.hwdec = default_hwdec();
+    }
 }
 
 pub fn settings_snapshot() -> Arc<Settings> {
@@ -713,7 +775,9 @@ fn make_private(dir: &std::path::Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
             if e.file_type().is_ok_and(|t| t.is_file()) {
-                let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o600));
+                // programs kept here stay runnable (#663)
+                let program = e.file_name() == "yt-dlp" || e.metadata().is_ok_and(|m| m.permissions().mode() & 0o100 != 0);
+                let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(if program { 0o700 } else { 0o600 }));
             }
         }
     }
@@ -1239,6 +1303,23 @@ pub struct HistoryEntry {
     pub duration: f64,
 }
 
+/// A Short played in the watch page comes back without `is_short`: it stays a Short.
+const HISTORY_ADD: &str = "INSERT INTO history(video_id, json, watched_at) VALUES (?1, ?2, ?3)
+     ON CONFLICT(video_id) DO UPDATE SET watched_at=excluded.watched_at,
+         json=CASE WHEN json_extract(history.json, '$.is_short') THEN json_set(excluded.json, '$.is_short', json('true'))
+              ELSE excluded.json END";
+
+static HISTORY_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes whenever the watch history list does, so pages can keep what they read.
+pub fn history_revision() -> u64 {
+    HISTORY_REVISION.load(Ordering::Relaxed)
+}
+
+fn history_changed() {
+    HISTORY_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn history_add(v: &VideoItem) {
     if crate::incognito::active() || !settings_snapshot().history_enabled {
         return;
@@ -1248,8 +1329,7 @@ pub fn history_add(v: &VideoItem) {
         let mut conn = db().lock();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO history(video_id, json, watched_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(video_id) DO UPDATE SET json=excluded.json, watched_at=excluded.watched_at",
+            HISTORY_ADD,
             params![v.id, j, crate::api::json::now()],
         )?;
         tx.execute(
@@ -1257,11 +1337,38 @@ pub fn history_add(v: &VideoItem) {
             [&v.id],
         )?;
         tx.commit()?;
+        history_changed();
         Ok(())
     })();
     if let Err(error) = result {
         eprintln!("streamtube: could not save watch history: {error}");
     }
+}
+
+/// Adds an entry from a backup or another app with the time it was watched. The later
+/// of two visits wins, and importing works with history off: the user asked for it.
+pub fn history_import(v: &VideoItem, watched_at: Option<i64>, progress: f64, duration: f64) -> bool {
+    let result = (|| -> Result<()> {
+        let j = serde_json::to_string(v)?;
+        let ok = |n: f64| if n.is_finite() && n > 0.0 { n } else { 0.0 };
+        let mut conn = db().lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO history(video_id, json, watched_at, progress, duration) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(video_id) DO UPDATE SET
+                 progress = CASE WHEN excluded.progress > 0 AND excluded.watched_at >= watched_at THEN excluded.progress ELSE progress END,
+                 duration = CASE WHEN excluded.duration > 0 AND excluded.watched_at >= watched_at THEN excluded.duration ELSE duration END,
+                 watched_at = MAX(watched_at, excluded.watched_at)",
+            params![v.id, j, watched_at.unwrap_or_else(crate::api::json::now), ok(progress), ok(duration)],
+        )?;
+        tx.execute("UPDATE history_sync SET removed=0 WHERE video_id=?1 AND removed<>0", [&v.id])?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        eprintln!("streamtube: could not import a history entry: {error}");
+    }
+    result.is_ok()
 }
 
 /// Fills in a history entry saved before its details were known (a Short from
@@ -1281,6 +1388,7 @@ pub fn history_fill_details(v: &VideoItem) {
     ) {
         eprintln!("streamtube: could not update watch history: {error}");
     }
+    history_changed();
 }
 
 fn migrate_history_sync(conn: &Connection) {
@@ -1521,6 +1629,15 @@ pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     .collect()
 }
 
+/// The videos the watch history has saved as Shorts.
+pub fn history_short_ids() -> std::collections::HashSet<String> {
+    let conn = db().lock();
+    let Ok(mut st) = conn.prepare("SELECT video_id FROM history WHERE json_extract(json, '$.is_short')") else {
+        return Default::default();
+    };
+    st.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+}
+
 /// video_id -> (progress, duration)
 pub fn progress_map() -> HashMap<String, (f64, f64)> {
     let conn = db().lock();
@@ -1593,7 +1710,9 @@ pub fn history_merge_remote(
         protected_video,
         requested_at,
         offset,
-    )
+    )?;
+    history_changed();
+    Ok(())
 }
 
 fn merge_remote_history(
@@ -1780,6 +1899,7 @@ pub(crate) fn try_history_remove(video_id: &str) -> Result<()> {
     )?;
     tx.execute("DELETE FROM history WHERE video_id=?1", [video_id])?;
     tx.commit()?;
+    history_changed();
     Ok(())
 }
 
@@ -1795,6 +1915,7 @@ pub fn history_clear() {
         )?;
         tx.execute("DELETE FROM history", [])?;
         tx.commit()?;
+        history_changed();
         Ok(())
     })();
     if let Err(error) = result {
@@ -1822,6 +1943,7 @@ mod history_merge_tests {
                 precision: 1.0,
             }),
             removal_token: None,
+            day: None,
         }
     }
 
@@ -1833,6 +1955,20 @@ mod history_merge_tests {
         )
         .optional()
         .unwrap()
+    }
+
+    #[test]
+    fn a_short_watched_again_in_the_watch_page_stays_a_short() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let add = |v: &VideoItem, at: i64| conn.execute(HISTORY_ADD, params![v.id, serde_json::to_string(v).unwrap(), at]).unwrap();
+        let short = VideoItem { id: VIDEO_ID.into(), is_short: true, ..Default::default() };
+        add(&short, 1);
+        add(&VideoItem { title: "Full details".into(), is_short: false, ..short.clone() }, 2);
+        let (json, at): (String, i64) = conn.query_row("SELECT json, watched_at FROM history", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let saved: VideoItem = serde_json::from_str(&json).unwrap();
+        assert!(saved.is_short);
+        assert_eq!((saved.title.as_str(), at), ("Full details", 2));
     }
 
     #[test]
@@ -3067,6 +3203,18 @@ mod settings_tests {
     }
 
     #[test]
+    fn hardware_decoding_keeps_the_old_boolean_and_new_modes() {
+        assert_eq!(settings_from_value(serde_json::json!({})).hwdec, "auto-copy");
+        assert_eq!(settings_from_value(serde_json::json!({"hwdec": true})).hwdec, "auto-copy");
+        assert_eq!(settings_from_value(serde_json::json!({"hwdec": false})).hwdec, "no");
+        assert_eq!(settings_from_value(serde_json::json!({"hwdec": "auto"})).hwdec, "auto");
+        assert_eq!(settings_from_value(serde_json::json!({"hwdec": "bogus"})).hwdec, "auto-copy");
+        assert_eq!(hwdec_value("auto"), "auto");
+        assert_eq!(hwdec_value("no"), "no");
+        assert_eq!(hwdec_value("bogus"), "auto-copy");
+    }
+
+    #[test]
     fn a_bad_field_keeps_the_others() {
         let raw = serde_json::json!({
             "hide_shorts": true,
@@ -3307,5 +3455,35 @@ mod cinema_tests {
     fn unknown_settings_survive_round_trip() {
         let s = settings_from_value(serde_json::json!({"theme":"oled","future_option":123}));
         assert_eq!(serde_json::to_value(s).unwrap()["future_option"], 123);
+    }
+}
+
+pub const AUTOSTART_ARG: &str = "--autostart";
+
+/// Whether Windows started this run at sign-in ("Start with Windows").
+pub fn started_by_autostart() -> bool {
+    std::env::args().any(|a| a == AUTOSTART_ARG)
+}
+
+/// Adds or removes the app in Windows' per-user startup list to match the
+/// "Start with Windows" setting, pointing at this exe (so a moved exe is fixed
+/// on the next start). Runs `reg.exe` on a background thread.
+pub fn sync_autostart() {
+    #[cfg(windows)]
+    {
+        let on = settings_snapshot().start_with_windows;
+        let exe = std::env::current_exe().ok();
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+            let mut cmd = std::process::Command::new("reg");
+            match (on, exe) {
+                (true, Some(exe)) => cmd
+                    .args(["add", KEY, "/v", "DreamTube", "/t", "REG_SZ", "/f", "/d"])
+                    .arg(format!("\"{}\" {}", exe.display(), AUTOSTART_ARG)),
+                _ => cmd.args(["delete", KEY, "/v", "DreamTube", "/f"]),
+            };
+            let _ = cmd.creation_flags(0x0800_0000).output(); // CREATE_NO_WINDOW
+        });
     }
 }

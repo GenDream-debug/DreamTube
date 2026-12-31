@@ -1336,7 +1336,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dreamtube"
-version = "1.0.7"
+version = "1.2.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1348,7 +1348,6 @@ dependencies = [
  "if-addrs",
  "image",
  "libloading 0.9.1",
- "objc2 0.6.5",
  "open",
  "parking_lot",
  "rand 0.9.5",

@@ -85,6 +85,28 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     fresh
 }
 
+/// What identifies an item in the feed, so the same video, channel or playlist
+/// isn't shown twice.
+fn item_key(i: &Item) -> (u8, &str) {
+    match i {
+        Item::Video(v) => (0, v.id.as_str()),
+        Item::Channel(c) => (1, c.id.as_str()),
+        Item::Playlist(p) => (2, p.id.as_str()),
+    }
+}
+
+/// Keeps the first of each item, and drops any already in `shown`. YouTube's
+/// next pages often repeat videos from earlier ones, and a feed mixed from
+/// several sources can hold the same video twice.
+fn unique(items: Vec<Item>, shown: &[Item]) -> Vec<Item> {
+    let mut seen: std::collections::HashSet<(u8, String)> =
+        shown.iter().map(|i| { let (k, id) = item_key(i); (k, id.to_owned()) }).collect();
+    items
+        .into_iter()
+        .filter(|i| { let (k, id) = item_key(i); id.is_empty() || seen.insert((k, id.to_owned())) })
+        .collect()
+}
+
 /// Where the home feed comes from, so a cached feed is only shown for the same source.
 fn feed_source() -> &'static str {
     if crate::api::web::connected() {
@@ -445,7 +467,7 @@ impl HomePage {
             && !STARTED.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             if let Some(items) = cached_home() {
-                self.items = Load::Ready(Arc::new(items));
+                self.items = Load::Ready(Arc::new(unique(items, &[])));
                 from_cache = true;
             }
         }
@@ -601,6 +623,7 @@ impl HomePage {
                 crate::perf::mark("home feed fetched");
                 match res {
                     Ok((items, cont)) => {
+                        let items = unique(items, &[]);
                         if chip == 0 && !items.is_empty() {
                             let snapshot = items.iter().take(60).cloned().collect::<Vec<_>>();
                             cx.background_executor()
@@ -750,7 +773,7 @@ impl Render for HomePage {
         }
         let rem = window.rem_size();
         let width = content_width(cx);
-        let (columns, card_width) = grid_columns(width, 300.0, rem);
+        let (columns, card_width) = grid_columns(width, 340.0, rem);
         let mut chips: Vec<AnyElement> = vec![
             chip(
                 "chip-all",
@@ -992,7 +1015,7 @@ impl Render for HomePage {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXPLORE, append_unique, discover_token};
+    use super::{EXPLORE, append_unique, discover_token, item_key, unique};
 
     #[test]
     fn explore_cursor_stops_at_end_of_catalog() {
@@ -1014,5 +1037,26 @@ mod tests {
         append_unique(&mut items, (20..60).map(video).collect());
         assert_eq!(items.len(), 60);
         assert_eq!(items[59].as_video().unwrap().id, "59");
+    }
+
+    fn video(id: &str) -> Item {
+        Item::Video(VideoItem { id: id.into(), ..Default::default() })
+    }
+
+    fn ids(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| item_key(i).1).collect()
+    }
+
+    #[test]
+    fn unique_drops_repeats_within_and_across_pages() {
+        let first = unique(vec![video("a"), video("b"), video("a")], &[]);
+        assert_eq!(ids(&first), ["a", "b"]);
+        let next = unique(vec![video("b"), video("c"), video("c")], &first);
+        assert_eq!(ids(&next), ["c"]);
+    }
+
+    #[test]
+    fn unique_keeps_items_without_an_id() {
+        assert_eq!(unique(vec![video(""), video("")], &[]).len(), 2);
     }
 }

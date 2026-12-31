@@ -66,14 +66,24 @@ impl Slot {
         };
         let state = Rc::new(RefCell::new(Own::Loading(HashSet::default())));
         let weak = Rc::downgrade(&state);
+        let cache_key = key(resource);
         let task = cx.spawn(async move |cx| {
             let result = fetch_in_background(url, pixels)
                 .await
                 .map_err(|e| ImageCacheError::Other(Arc::new(e)));
             let Some(state) = weak.upgrade() else { return };
+            let bytes = result.as_ref().map(size_of).unwrap_or(0);
             let prev = std::mem::replace(&mut *state.borrow_mut(), Own::Done(result));
             if let Own::Loading(views) = prev {
                 cx.update(|cx| {
+                    if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
+                        images.update(cx, |cache, cx| {
+                            if let Some(entry) = cache.items.get_mut(&cache_key) {
+                                record_bytes(&mut entry.bytes, &mut cache.total, bytes);
+                            }
+                            cache.schedule_trim(cx);
+                        });
+                    }
                     for v in views {
                         cx.notify(v);
                     }
@@ -287,6 +297,10 @@ fn select_evictions(
     evicted
 }
 
+/// How many times a scroll trim retries while the cache stays over budget (what
+/// is on screen alone may be over it, e.g. on a very large window).
+const TRIM_ATTEMPTS: u32 = 5;
+
 struct Entry {
     item: Slot,
     /// navigation generation in which it was last drawn
@@ -378,6 +392,13 @@ fn size_of(img: &Arc<RenderImage>) -> usize {
 }
 
 impl ImageCache for LruImageCache {
+    fn peek(&self, resource: &Resource) -> Option<LoadResult> {
+        let base = key(resource);
+        [MAX_PIXELS, 640 * 360, 1280 * 720, 0]
+            .into_iter()
+            .find_map(|p| self.items.get(&(base ^ p))?.item.get())
+    }
+
     fn load(
         &mut self,
         resource: &Resource,
@@ -407,10 +428,24 @@ impl ImageCache for LruImageCache {
         let r = e.item.use_image(window);
         if e.bytes == 0 {
             if let Some(Ok(img)) = &r {
-                e.bytes = size_of(img);
-                self.total += e.bytes;
+                record_bytes(&mut e.bytes, &mut self.total, size_of(img));
             }
         }
+        self.schedule_trim(cx);
+        r
+    }
+}
+
+// Completion and drawing may both observe the same decoded image.
+fn record_bytes(entry: &mut usize, total: &mut usize, bytes: usize) {
+    if *entry == 0 {
+        *entry = bytes;
+        *total += bytes;
+    }
+}
+
+impl LruImageCache {
+    fn schedule_trim(&mut self, cx: &mut App) {
         // Scrolling a long page draws new images without navigating, so nothing
         // else would bring the cache back within budget: free what went off screen
         // shortly after (once the scroll has settled into a frame).
@@ -418,28 +453,39 @@ impl ImageCache for LruImageCache {
             if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
                 self.trim_pending = true;
                 cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(500))
-                        .await;
-                    let _ = cx.update(|cx| {
-                        let freed = images.update(cx, |c, cx| {
-                            c.trim_pending = false;
-                            c.trim_off_screen(cx)
+                    let mut wait = std::time::Duration::from_millis(500);
+                    // A quick flick can draw past the budget in less than
+                    // OFF_SCREEN_AFTER, so nothing is off screen yet when the first
+                    // trim runs. Then redraw (so what's on screen gets a newer draw
+                    // time) and try again, a few times, until within budget.
+                    for attempt in 0..TRIM_ATTEMPTS {
+                        cx.background_executor().timer(wait).await;
+                        wait = OFF_SCREEN_AFTER + std::time::Duration::from_millis(100);
+                        let (freed, over) = cx.update(|cx| {
+                            images.update(cx, |c, cx| {
+                                let freed = c.trim_off_screen(cx);
+                                (freed, c.total > BUDGET_BYTES || c.items.len() > MAX_ENTRIES)
+                            })
                         });
-                        // a view that wasn't redrawn may still show a freed picture
-                        if freed {
-                            crate::ui::app::refresh_all_pages(cx);
+                        cx.update(|cx| {
+                            // a view that wasn't redrawn may still show a freed picture
+                            if freed {
+                                crate::ui::app::refresh_all_pages(cx);
+                            } else if over {
+                                cx.refresh_windows();
+                            }
+                        });
+                        if !over || attempt + 1 == TRIM_ATTEMPTS {
+                            break;
                         }
-                    });
+                    }
+                    cx.update(|cx| images.update(cx, |c, _| c.trim_pending = false));
                 })
                 .detach();
             }
         }
-        r
     }
-}
 
-impl LruImageCache {
     /// Frees images not drawn on the current page (and stale unseen ones).
     fn trim(&mut self, cx: &mut App) -> bool {
         let gen_ = self.gen_;
@@ -586,5 +632,20 @@ mod tests {
         // Under both budget and cap: only stale entry is evicted
         let evicted_stale = select_evictions(&entries, 1100, 10_000, 10);
         assert_eq!(evicted_stale, vec![1]);
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::{BUDGET_BYTES, record_bytes};
+
+    #[test]
+    fn completed_image_counts_before_redraw_and_only_once() {
+        let mut total = BUDGET_BYTES - 1;
+        let mut entry = 0;
+        record_bytes(&mut entry, &mut total, 4);
+        assert_eq!(total, BUDGET_BYTES + 3);
+        record_bytes(&mut entry, &mut total, 4);
+        assert_eq!(total, BUDGET_BYTES + 3);
     }
 }

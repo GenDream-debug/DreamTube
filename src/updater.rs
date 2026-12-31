@@ -235,7 +235,7 @@ pub fn check_now(manual: bool, cx: &mut App) {
                 if manual {
                     toast(
                         cx,
-                        tf!("Stream Tube {0} is the latest version", current_version()),
+                        tf!("DreamTube {0} is the latest version", current_version()),
                     );
                 }
             }

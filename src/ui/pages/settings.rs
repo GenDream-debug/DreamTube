@@ -270,6 +270,9 @@ impl SettingsPage {
 
 /// Applies a changed setting to the running app (theme, palette, current playback).
 fn after_change(id: &str, window: &mut Window, cx: &mut App) {
+    if id == "autostart" {
+        store::sync_autostart();
+    }
     if id == "app-language" {
         crate::i18n::apply_component_locale();
         window.set_window_title(&format!("{} - DreamTube", t("Settings")));
@@ -459,17 +462,17 @@ fn switch(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &App) ->
         .id(id)
         .flex_none()
         .relative()
-        .w(px(40.))
-        .h(px(22.))
+        .w(rems(2.5))
+        .h(rems(1.375))
         .rounded_full()
         .cursor_pointer()
         .bg(if on { p.accent } else { p.hover })
         .child(
             div()
                 .absolute()
-                .top(px(3.))
-                .left(if on { px(21.) } else { px(3.) })
-                .size(px(16.))
+                .top(rems(0.1875))
+                .left(if on { rems(1.3125) } else { rems(0.1875) })
+                .size(rems(1.))
                 .rounded_full()
                 .bg(white()),
         )
@@ -747,7 +750,7 @@ impl SettingsPage {
     ) -> AnyElement {
         let p = pal(cx);
         let open = self.open_dd == Some(id);
-        let mut el = div().relative().flex_none().w(px(width)).child(
+        let mut el = div().relative().flex_none().w(rems(width / 16.)).child(
             div()
                 .id(id)
                 .flex()
@@ -857,7 +860,7 @@ impl SettingsPage {
             // height, so in either case the list sits just beside the button.
             el = el.child(
                 div().absolute().top_0().left_0().w_full().child(
-                    deferred(anchored().child(div().w(px(width)).pt(px(40.)).child(
+                    deferred(anchored().child(div().w(rems(width / 16.)).pt(rems(2.5)).child(
                         nested_scroll(SharedString::from(format!("{id}-wrap")), list),
                     )))
                     .with_priority(5),
@@ -1228,6 +1231,12 @@ impl SettingsPage {
                 switch("minimize-to-tray", s.minimize_to_tray, |s, v| s.minimize_to_tray = v, cx),
                 cx,
             )))
+            .when(cfg!(windows), |card| card.child(row(
+                "Start with Windows",
+                "Open DreamTube in the notification area when you sign in to Windows",
+                switch("autostart", s.start_with_windows, |s, v| s.start_with_windows = v, cx),
+                cx,
+            )))
             .child(row("Density", "", self.choice("density", &[("compact".to_string(), "Compact"), ("default".to_string(), "Default"), ("comfortable".to_string(), "Comfortable")], s.density.clone(), |s, v| s.density = v, cx), cx))
             .child(row("Thumbnail corners", "", self.choice("radius", &[(0.0f32, "Square"), (6.0, "Small"), (12.0, "Rounded"), (18.0, "Large")], s.thumb_radius, |s, v| s.thumb_radius = v, cx), cx))
             .child(row("Up next thumbnail size", "", self.choice("up-next-thumbnail-size", store::UP_NEXT_THUMBNAIL_SIZES, s.up_next_thumbnail_width, |s, v| s.up_next_thumbnail_width = v, cx), cx))
@@ -1252,6 +1261,12 @@ impl SettingsPage {
                 "Full-height theater mode",
                 "Fit the video in the space below the top bar and tabs.",
                 switch("theater-full-height", s.theater_full_height, |s, v| s.theater_full_height = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Mini player while scrolling",
+                "Show the mini player when you scroll past the video on the watch page",
+                switch("scroll-mini-player", s.scroll_mini_player, |s, v| s.scroll_mini_player = v, cx),
                 cx,
             ))
             .child(row(
@@ -1330,7 +1345,15 @@ impl SettingsPage {
                 )
             })
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
+            .child(row("Speed button on the player", "Shows the speed on the player bar; scroll over it to change, click for normal", switch("speed-btn", s.speed_button, |s, v| s.speed_button = v, cx), cx))
+            .child(row("Picture button on the player", "Brightness and tint, with preset effects", switch("picture-btn", s.picture_button, |s, v| s.picture_button = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
+            .child(row(
+                "Read further ahead",
+                "Buffer about 20 minutes of the video instead of 40 seconds, so it keeps playing through a slow connection. Uses more memory; applies from the next video",
+                switch("read-ahead", s.read_ahead, |s, v| s.read_ahead = v, cx),
+                cx,
+            ))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
             .child(row(
@@ -1347,7 +1370,22 @@ impl SettingsPage {
             ))
             .child(row("Volume boost", "200%", switch("volume-boost", s.volume_boost, |s, v| s.volume_boost = v, cx), cx))
             .child(row("Night audio", "Voice", switch("night", s.night_audio, |s, v| s.night_audio = v, cx), cx))
-            .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
+            .child(row(
+                "Hardware decoding",
+                "Takes effect after restart. Direct may avoid a decoder copy, but frames still reach the CPU for rendering",
+                self.choice(
+                    "hwdec",
+                    &[
+                        ("auto".to_string(), "Auto (direct)"),
+                        ("auto-copy".to_string(), "Auto (copy)"),
+                        ("no".to_string(), "Off"),
+                    ],
+                    s.hwdec.clone(),
+                    |s, v| s.hwdec = v,
+                    cx,
+                ),
+                cx,
+            ))
             .child(row(
                 "Full-resolution rendering",
                 "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU",
@@ -1945,7 +1983,7 @@ impl SettingsPage {
                         div()
                             .border_b_1()
                             .border_color(p.border)
-                            .w(px(280.))
+                            .w(rems(17.5))
                             .child(Input::new(&self.keyword).appearance(false)),
                         cx,
                     ))
@@ -2111,10 +2149,20 @@ impl SettingsPage {
             .child(row(
                 "Clear watch history",
                 "",
-                pill("cwh", Some("trash-2"), "Clear", cx).on_click(|_, _, cx| {
-                    store::history_clear();
-                    cx.default_global::<crate::ui::cards::Watched>().0.clear();
-                    toast(cx, t("Watch history cleared"));
+                pill("cwh", Some("trash-2"), "Clear", cx).on_click(|_, window, cx| {
+                    crate::ui::app::confirm(
+                        "Clear watch history?",
+                        "All watch history on this device and resume positions will be deleted.",
+                        "Clear",
+                        window,
+                        cx,
+                        |_, cx| {
+                            store::history_clear();
+                            cx.default_global::<crate::ui::cards::Watched>().0.clear();
+                            crate::ui::app::refresh_all_pages(cx);
+                            toast(cx, t("Watch history cleared"));
+                        },
+                    );
                 }),
                 cx,
             ))
@@ -2539,9 +2587,9 @@ impl Render for SettingsPage {
             .flex_col()
             .gap_1()
             .w(if window.viewport_size().width < px(960.) {
-                px(170.)
+                rems(10.625)
             } else {
-                px(240.)
+                rems(15.)
             })
             .flex_none()
             .child(
@@ -2661,7 +2709,7 @@ impl Render for SettingsPage {
                             .flex_col()
                             .gap_4()
                             .flex_1()
-                            .max_w(px(860.))
+                            .max_w(rems(53.75))
                             .min_w_0()
                             .child(section_title(tf!("Results for “{0}”", query), cx).text_2xl())
                             .child(all),
@@ -2703,7 +2751,7 @@ impl Render for SettingsPage {
                         .flex_col()
                         .gap_4()
                         .flex_1()
-                        .max_w(px(860.))
+                        .max_w(rems(53.75))
                         .min_w_0()
                         .child(section_title(title, cx).text_2xl())
                         .child(content),

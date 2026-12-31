@@ -192,6 +192,7 @@ pub fn thumbnail(
         // overflow_hidden clips to a rectangle, so the image rounds its own corners
         .child({
             let image = img(SharedString::from(url.clone()))
+                .lazy()
                 .size_full()
                 .rounded(radius)
                 .aspect_ratio(w / h)
@@ -201,6 +202,7 @@ pub fn thumbnail(
                 let original = SharedString::from(v.thumbnail.clone());
                 image.with_fallback(move || {
                     img(original.clone())
+                        .lazy()
                         .size_full()
                         .rounded(radius)
                         .aspect_ratio(w / h)
@@ -659,13 +661,13 @@ fn watch_route(v: &VideoItem) -> Route {
     }
 }
 
-fn video_title(id: impl Into<ElementId>, title: String) -> Stateful<Div> {
+fn video_title(id: impl Into<ElementId>, title: String, max_lines: usize) -> Stateful<Div> {
     let title = SharedString::from(title);
     let full_title = title.clone();
     div()
         .id("video-title")
         .text_ellipsis()
-        .line_clamp(2)
+        .line_clamp(max_lines)
         .tooltip(move |window, cx| {
             Tooltip::new(full_title.clone())
                 .max_w(px(420.))
@@ -836,7 +838,7 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
                         .min_w_0()
                         .gap_1()
                         .child(
-                            video_title(SharedString::from(format!("vct-{}", v.id)), title)
+                            video_title(SharedString::from(format!("vct-{}", v.id)), title, 3)
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text),
@@ -878,6 +880,20 @@ pub fn video_card(v: &VideoItem, width: Pixels, show_channel: bool, cx: &mut App
 }
 
 pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
+    shorts_card_inner(v, width, MenuExtra::default(), |_| {}, cx)
+}
+
+/// A Shorts card in a list the Shorts player should follow: `before_open` hands it over.
+pub fn shorts_card_from(v: &VideoItem, width: Pixels, before_open: impl Fn(&mut App) + 'static, cx: &mut App) -> AnyElement {
+    shorts_card_inner(v, width, MenuExtra::default(), before_open, cx)
+}
+
+/// A Shorts card; `extra` items go into its menu.
+pub fn shorts_card_with(v: &VideoItem, width: Pixels, extra: impl Into<MenuExtra>, cx: &mut App) -> AnyElement {
+    shorts_card_inner(v, width, extra.into(), |_| {}, cx)
+}
+
+fn shorts_card_inner(v: &VideoItem, width: Pixels, extra: MenuExtra, before_open: impl Fn(&mut App) + 'static, cx: &mut App) -> AnyElement {
     let p = pal(cx);
     let s = store::settings_snapshot();
     let (title, thumb) = branded_with(v, &s, cx);
@@ -898,14 +914,12 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
         .cursor_pointer()
         .group("card")
         .on_aux_click(middle_click_tab(route.clone()))
-        .on_mouse_down(
-            MouseButton::Right,
-            right_click_menu(v, MenuExtra::default()),
-        )
+        .on_mouse_down(MouseButton::Right, right_click_menu(v, extra.clone()))
         .on_click(move |_, window, cx| {
             if has_text_selection(window, cx) {
                 return;
             }
+            before_open(cx);
             navigate(route.clone(), window, cx)
         })
         .child(hover_backdrop(cx))
@@ -928,7 +942,7 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .child(
-                            video_title(SharedString::from(format!("sct-{}", v.id)), title)
+                            video_title(SharedString::from(format!("sct-{}", v.id)), title, 2)
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text),
@@ -937,9 +951,10 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
                             d.child(div().text_xs().text_color(p.text2).child(vt))
                         }),
                 )
-                .child(more_button(
+                .child(more_button_with(
                     SharedString::from(format!("sm-{}", v.id)),
                     v,
+                    extra,
                     cx,
                 )),
         )
@@ -996,7 +1011,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                         .flex()
                         .gap_2()
                         .child(
-                            video_title(SharedString::from(format!("vrt-{}", v.id)), title)
+                            video_title(SharedString::from(format!("vrt-{}", v.id)), title, 2)
                                 .flex_1()
                                 .text_lg()
                                 .text_color(p.text),
@@ -1127,7 +1142,7 @@ pub fn compact_row(
                 .min_w_0()
                 .gap_1()
                 .child(
-                    video_title(SharedString::from(format!("crt-{}", v.id)), title)
+                    video_title(SharedString::from(format!("crt-{}", v.id)), title, 2)
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text),
@@ -1137,6 +1152,10 @@ pub fn compact_row(
                     let cid = v.channel_id.clone();
                     div()
                         .id(SharedString::from(format!("crc-{}", v.id)))
+                        // only as wide as the name: stretched across the column, a click
+                        // on the empty space after it opened the channel instead of the video
+                        .self_start()
+                        .max_w_full()
                         .text_xs()
                         .text_color(p.text2)
                         .truncate()
@@ -1626,6 +1645,7 @@ pub fn playlist_thumb(
                 .when_some(thumb, |d, t| {
                     d.child(
                         img(SharedString::from(t))
+                            .lazy()
                             .size_full()
                             .rounded(radius)
                             .object_fit(ObjectFit::Cover),

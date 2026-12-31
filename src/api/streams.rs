@@ -118,7 +118,14 @@ fn resolve_with_cancel(video_id: &str, cancel: &http::CancelToken) -> Result<Str
     if cancel.is_cancelled() {
         return Err(anyhow!("cancelled"));
     }
+    let asked = std::time::Instant::now();
     let res = resolve_once_with_cancel(video_id, cancel);
+    let res = match res {
+        Err(e) if !cancel.is_cancelled() && bot_check(&format!("{e:#}")) && renew_visitor(asked) => {
+            visionos_c(video_id, cancel).map_err(|_| e)
+        }
+        other => other,
+    };
     match res {
         Err(e) if !cancel.is_cancelled() && bot_check(&format!("{e:#}")) => {
             with_other_family(video_id, e, cancel)
@@ -127,9 +134,15 @@ fn resolve_with_cancel(video_id: &str, cancel: &http::CancelToken) -> Result<Str
     }
 }
 
-/// "Sign in to confirm you're not a bot": YouTube flagged this network's address.
+/// YouTube's sign-in gate for an anonymous caller, usually the per-address bot
+/// check "Sign in to confirm you're not a bot". Innertube keeps the
+/// machine-readable status next to a localized reason, so match
+/// `LOGIN_REQUIRED` too and localized bot checks still retry the family. It
+/// also fires for age or members-only refusals; those retry the other family
+/// once before the sign-in fallback.
 fn bot_check(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("not a bot")
+    let error = error.to_ascii_lowercase();
+    error.contains("not a bot") || error.contains("login_required")
 }
 
 /// YouTube's bot check is per address: on some networks it refuses a video over
@@ -179,7 +192,6 @@ fn resolve_once_with_cancel(video_id: &str, cancel: &http::CancelToken) -> Resul
         // playback needs one: "No playable stream found" (#268)
         Ok(info) if info.is_live && info.hls_url.is_none() && !cancel.is_cancelled() => {
             visionos_c(video_id, cancel)
-                .or_else(|_| ios_c(video_id, cancel))
                 .ok()
                 .filter(|i| i.hls_url.is_some())
                 .map(Ok)
@@ -190,7 +202,51 @@ fn resolve_once_with_cancel(video_id: &str, cancel: &http::CancelToken) -> Resul
     if cancel.is_cancelled() {
         return Err(anyhow!("cancelled"));
     }
+    let res = res.or_else(|e| with_other_clients(video_id, e, cancel));
     with_sign_in_fallback(video_id, res)
+}
+
+/// A client picked in Settings stands alone when YouTube asks it to sign in: the
+/// built-in ones it didn't try may still play the video, above all the TV client,
+/// which plays as the signed-in account (#568, #636).
+fn with_other_clients(
+    video_id: &str,
+    first: anyhow::Error,
+    cancel: &http::CancelToken,
+) -> Result<StreamInfo> {
+    let mut error = format!("{first:#}");
+    if cancel.is_cancelled() || !verification_requested(&error) {
+        return Err(first);
+    }
+    for client in untried_clients(&error) {
+        if cancel.is_cancelled() {
+            return Err(anyhow!("cancelled"));
+        }
+        let res = match client {
+            "visionOS" => visionos_c(video_id, cancel),
+            "TV" => tv(video_id),
+            _ => android_vr(video_id).and_then(|i| {
+                if i.video.is_empty() && i.hls_url.is_none() {
+                    Err(anyhow!("Android VR: no playable formats"))
+                } else {
+                    Ok(i)
+                }
+            }),
+        };
+        match res {
+            Ok(info) => return Ok(info),
+            Err(e) => error = format!("{error}\n{e:#}"),
+        }
+    }
+    Err(anyhow!(error))
+}
+
+fn untried_clients(error: &str) -> Vec<&'static str> {
+    let tried = attempted_clients(error);
+    ["visionOS", "TV", "Android VR"]
+        .into_iter()
+        .filter(|c| !tried.contains(c))
+        .collect()
 }
 
 fn resolve_anonymous_with_cancel(video_id: &str, cancel: &http::CancelToken) -> Result<StreamInfo> {
@@ -204,30 +260,18 @@ fn resolve_anonymous_with_cancel(video_id: &str, cancel: &http::CancelToken) -> 
     check_cancel()?;
     let mode = crate::store::settings_snapshot().stream_backend.clone();
     match mode.as_str() {
-        "ytdlp" => ytdlp_streams(video_id),
-        "tv" => tv(video_id)
-            .or_else(|e| {
-                check_cancel()
-                    .and_then(|_| visionos_c(video_id, cancel))
-                    .map_err(|e2| anyhow!("{e}\n{e2}"))
-            })
-            .or_else(|e| {
-                check_cancel()
-                    .and_then(|_| ios_c(video_id, cancel))
-                    .map_err(|e2| anyhow!("{e}\n{e2}"))
-            }),
+        "ytdlp" => ytdlp_streams(video_id).map_err(|e| anyhow!("yt-dlp: {e}")),
+        "tv" => tv(video_id).or_else(|e| {
+            check_cancel()
+                .and_then(|_| visionos_c(video_id, cancel))
+                .map_err(|e2| anyhow!("{e}\n{e2}"))
+        }),
         // a chosen client first, the other built-in one if it fails
-        "visionos" | "innertube" => visionos_c(video_id, cancel)
-            .or_else(|e| {
-                check_cancel()
-                    .and_then(|_| ios_c(video_id, cancel))
-                    .map_err(|e2| anyhow!("{e}\n{e2}"))
-            })
-            .or_else(|e| {
-                check_cancel()
-                    .and_then(|_| android_vr(video_id))
-                    .map_err(|e2| anyhow!("{e}\n{e2}"))
-            }),
+        "visionos" | "innertube" => visionos_c(video_id, cancel).or_else(|e| {
+            check_cancel()
+                .and_then(|_| android_vr(video_id))
+                .map_err(|e2| anyhow!("{e}\n{e2}"))
+        }),
         "android_vr" => android_vr(video_id)
             .and_then(|i| {
                 if i.video.is_empty() && i.hls_url.is_none() {
@@ -239,11 +283,6 @@ fn resolve_anonymous_with_cancel(video_id: &str, cancel: &http::CancelToken) -> 
             .or_else(|e| {
                 check_cancel()
                     .and_then(|_| visionos_c(video_id, cancel))
-                    .map_err(|e2| anyhow!("{e}\n{e2}"))
-            })
-            .or_else(|e| {
-                check_cancel()
-                    .and_then(|_| ios_c(video_id, cancel))
                     .map_err(|e2| anyhow!("{e}\n{e2}"))
             }),
         _ => {
@@ -298,13 +337,6 @@ fn resolve_anonymous_with_cancel(video_id: &str, cancel: &http::CancelToken) -> 
                 }
                 check_cancel()?;
             }
-            // videos made for kids (YouTube Kids) are refused to visionOS and
-            // Android VR, but the iOS client serves the same kind of HLS manifest
-            let vision_err = match ios_c(video_id, cancel) {
-                Ok(info) => return Ok(info),
-                Err(e) => anyhow!("{vision_err}\n{e}"),
-            };
-            check_cancel()?;
             // the Android client often serves only the 360p muxed file: keep that
             // as a last resort behind TV, yt-dlp and Android VR
             let (android_low, vision_err) = match android(video_id) {
@@ -342,7 +374,7 @@ fn resolve_anonymous_with_cancel(video_id: &str, cancel: &http::CancelToken) -> 
                 // without yt-dlp, Innertube formats are the best we have
                 (Err(_), Ok(v)) if !v.video.is_empty() || v.hls_url.is_some() => Ok(v),
                 (Err(e1), Ok(_)) => Err(anyhow!("{vision_err}\nyt-dlp: {e1}")),
-                (Err(e1), Err(e2)) => Err(anyhow!("{vision_err}\nyt-dlp: {e1}\nInnertube: {e2}")),
+                (Err(e1), Err(e2)) => Err(anyhow!("{vision_err}\nyt-dlp: {e1}\n{e2}")),
             }
             .or_else(|e| android_low.ok_or(e))
         }
@@ -397,17 +429,14 @@ fn inflight_lock(id: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
     m.entry(id.to_string()).or_default().clone()
 }
 
-static VISITOR_DATA: parking_lot::Mutex<Option<(String, std::time::Instant)>> =
-    parking_lot::Mutex::new(None);
-
 fn invalidate_visitor_data() {
-    *VISITOR_DATA.lock() = None;
+    *VISITOR.lock() = None;
 }
 
 /// Anonymous visitor id. Player requests carrying one are far less likely to be
 /// answered with "Sign in to confirm you're not a bot". Cached for the session.
 pub fn visitor_data() -> Option<String> {
-    if let Some((v, t)) = VISITOR_DATA.lock().clone() {
+    if let Some((v, t)) = VISITOR.lock().clone() {
         if t.elapsed() < std::time::Duration::from_secs(6 * 3600) {
             return Some(v);
         }
@@ -423,18 +452,35 @@ pub fn visitor_data() -> Option<String> {
         .pointer("/responseContext/visitorData")?
         .as_str()?
         .to_string();
-    *VISITOR_DATA.lock() = Some((v.clone(), std::time::Instant::now()));
+    *VISITOR.lock() = Some((v.clone(), std::time::Instant::now()));
     Some(v)
+}
+
+/// The visitor id and when it was handed out.
+static VISITOR: parking_lot::Mutex<Option<(String, std::time::Instant)>> = parking_lot::Mutex::new(None);
+
+/// Gets a new visitor id after a bot check: YouTube answers a request without one
+/// (fetching it failed) with a bot check on any network. False when there is none to
+/// be had, or when the refused request already carried one from the last few minutes:
+/// then it's the network's address that is refused.
+fn renew_visitor(asked: std::time::Instant) -> bool {
+    const FRESH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    {
+        let mut kept = VISITOR.lock();
+        match &*kept {
+            // another video got it while this one was being refused
+            Some((_, t)) if *t > asked => return true,
+            Some((_, t)) if t.elapsed() < FRESH => return false,
+            _ => *kept = None,
+        }
+    }
+    visitor_data().is_some()
 }
 
 const VISION_VERSION: &str = "1.02";
 const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
-const IOS_VERSION: &str = "20.10.4";
-const IOS_UA: &str =
-    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-
-/// An Apple Innertube client whose player response carries a usable HLS manifest.
+/// An Apple visionOS Innertube client whose player response carries a usable HLS manifest.
 struct HlsClient {
     label: &'static str,
     source: &'static str,
@@ -442,8 +488,6 @@ struct HlsClient {
     version: &'static str,
     ua: &'static str,
     client: Value,
-    /// iOS leaves the HLS manifest out of responses tied to the app's visitor id
-    visitor: bool,
 }
 
 /// visionOS client: metadata, captions and storyboard from the player
@@ -468,51 +512,10 @@ fn visionos_c(video_id: &str, cancel: &http::CancelToken) -> Result<StreamInfo> 
                 "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
                 "osName": "visionOS", "osVersion": "26.5.23O471",
             }),
-            visitor: true,
         },
         cancel,
     )
 }
-
-/// iOS client: the same HLS playback as visionOS, and it also plays videos
-/// made for kids, which visionOS and Android VR refuse.
-/// The iOS client's HLS master playlist for a video (used to download videos
-/// made for kids, which yt-dlp gets no formats for).
-pub fn ios_hls_manifest(video_id: &str) -> Result<String> {
-    ios_c(video_id, &http::CancelToken::new())?
-        .hls_url
-        .ok_or_else(|| anyhow!("iOS: no HLS manifest"))
-}
-
-#[cfg(test)]
-fn ios(video_id: &str) -> Result<StreamInfo> {
-    ios_c(video_id, &http::CancelToken::new())
-}
-
-fn ios_c(video_id: &str, cancel: &http::CancelToken) -> Result<StreamInfo> {
-    hls_client(
-        video_id,
-        HlsClient {
-            label: "iOS",
-            source: "ios",
-            id: "5",
-            version: IOS_VERSION,
-            ua: IOS_UA,
-            client: json!({
-                "clientName": "IOS", "clientVersion": IOS_VERSION,
-                "deviceMake": "Apple", "deviceModel": "iPhone16,2",
-                "osName": "iPhone", "osVersion": "18.3.2.22D82",
-            }),
-            visitor: false,
-        },
-        cancel,
-    )
-}
-
-/// The visitor id that last got the iOS client an HLS manifest. YouTube puts
-/// some visitors in a SABR-only experiment that leaves the manifest out, so a
-/// visitor that works is kept.
-static IOS_VISITOR: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
 
 fn hls_client(video_id: &str, c: HlsClient, cancel: &http::CancelToken) -> Result<StreamInfo> {
     let s = crate::store::settings_snapshot();
@@ -554,57 +557,14 @@ fn hls_client(video_id: &str, c: HlsClient, cancel: &http::CancelToken) -> Resul
         }
         Ok(r)
     };
-    let has_hls = |r: &Value| r.pointer("/streamingData/hlsManifestUrl").is_some();
-    let r = if c.visitor {
-        match call(&visitor_data().unwrap_or_default()) {
-            Ok(r) => r,
-            Err(e) => {
-                if is_transient_throttle_error(&format!("{e:#}")) {
-                    invalidate_visitor_data();
-                }
-                return Err(e);
+    let r = match call(&visitor_data().unwrap_or_default()) {
+        Ok(r) => r,
+        Err(e) => {
+            if is_transient_throttle_error(&format!("{e:#}")) {
+                invalidate_visitor_data();
             }
+            return Err(e);
         }
-    } else {
-        // the kept visitor first, then fresh ones (each new request is a new visitor)
-        let mut last = None;
-        for attempt in 0..5 {
-            if cancel.is_cancelled() {
-                return Err(anyhow!("cancelled"));
-            }
-            let kept = IOS_VISITOR.lock().clone();
-            let vd = if attempt % 2 == 0 {
-                kept.clone()
-            } else {
-                String::new()
-            };
-            let r = match call(&vd) {
-                Ok(r) => r,
-                Err(e) => {
-                    if is_transient_throttle_error(&format!("{e:#}")) {
-                        IOS_VISITOR.lock().clear();
-                    }
-                    return Err(e);
-                }
-            };
-            if has_hls(&r) {
-                if vd.is_empty() {
-                    if let Some(v) = r
-                        .pointer("/responseContext/visitorData")
-                        .and_then(Value::as_str)
-                    {
-                        *IOS_VISITOR.lock() = v.to_string();
-                    }
-                }
-                last = Some(r);
-                break;
-            }
-            if !kept.is_empty() && vd == kept && attempt >= 2 {
-                IOS_VISITOR.lock().clear();
-            }
-            last = Some(r);
-        }
-        last.ok_or_else(|| anyhow!("{label}: no response"))?
     };
     let mut info = parse_player(&r);
     let hls = info
@@ -767,10 +727,11 @@ fn hls_variants(
             .or(media.first())
             .and_then(|l| l.split("URI=\"").nth(1)?.split('"').next());
         if let Some(uri) = probe {
-            if let Err(e) = http::get_text(uri) {
+            let playlist = http::get_text(uri).map_err(|e| {
                 eprintln!("[streams] {video_id}: HLS audio playlist unusable: {e}");
-                return Err(anyhow!("HLS audio playlist unavailable"));
-            }
+                anyhow!("HLS audio playlist unavailable")
+            })?;
+            crate::player::proxy::remember_media_playlist(uri, playlist.into());
         }
     }
     if audio.len() < 2 {
@@ -839,7 +800,7 @@ fn android_vr(video_id: &str) -> Result<StreamInfo> {
             ("X-Goog-Visitor-Id", &vd),
         ],
     )?;
-    if let Some(err) = playability_error(&r, None) {
+    if let Some(err) = playability_error(&r, Some("Android VR")) {
         return Err(err);
     }
     let mut info = parse_player(&r);
@@ -1584,6 +1545,9 @@ fn sort_formats(info: &mut StreamInfo) {
 
 static YTDLP_CACHED: parking_lot::Mutex<Option<(String, Option<String>)>> =
     parking_lot::Mutex::new(None);
+/// When yt-dlp was last looked for and not found.
+static YTDLP_MISSED: parking_lot::Mutex<Option<std::time::Instant>> =
+    parking_lot::Mutex::new(None);
 
 /// Forget where yt-dlp was (or wasn't) found, e.g. after fetching it.
 pub fn reset_ytdlp_cache() {
@@ -1595,10 +1559,22 @@ pub fn ytdlp_path() -> Option<String> {
     let custom = crate::store::settings_snapshot().ytdlp_path.clone();
     if let Some((key, found)) = CACHED.lock().clone() {
         if key == custom {
+            // it may have been installed since, or been locked by a virus scan (#633);
+            // looking again starts programs, so that happens off this thread
+            let mut missed = YTDLP_MISSED.lock();
+            if found.is_none() && missed.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+                *missed = Some(std::time::Instant::now());
+                std::thread::spawn(move || {
+                    if let Some(p) = find_ytdlp(&custom) {
+                        *CACHED.lock() = Some((custom, Some(p)));
+                    }
+                });
+            }
             return found;
         }
     }
     let found = find_ytdlp(&custom);
+    *YTDLP_MISSED.lock() = Some(std::time::Instant::now());
     *CACHED.lock() = Some((custom, found.clone()));
     found
 }
@@ -1662,6 +1638,43 @@ pub(crate) fn verification_requested(error: &str) -> bool {
         || e.contains("age_check_required")
 }
 
+/// Which playback clients an aggregated resolution error came from, in error
+/// order. Used to explain what was attempted when YouTube refuses every
+/// anonymous client.
+pub(crate) fn attempted_clients(error: &str) -> Vec<&'static str> {
+    const PREFIXES: &[(&str, &str)] = &[
+        ("visionOS: ", "visionOS"),
+        ("Android: ", "Android"),
+        ("Android VR: ", "Android VR"),
+        ("TV: ", "TV"),
+        ("TV (signed in): ", "TV"),
+        ("yt-dlp: ", "yt-dlp"),
+        ("yt-dlp (signed in): ", "yt-dlp"),
+    ];
+    let mut clients = Vec::new();
+    for line in error.lines() {
+        let Some(&(_, client)) = PREFIXES.iter().find(|(prefix, _)| line.starts_with(prefix)) else {
+            continue;
+        };
+        if !clients.contains(&client) {
+            clients.push(client);
+        }
+    }
+    clients
+}
+
+/// Whether the video itself can't be played (removed, private, blocked), as opposed
+/// to a connection problem or a bot check, which the next video would hit too.
+pub(crate) fn is_unavailable(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    let private = e.contains("private video") || e.contains("video is private");
+    private
+        || !verification_requested(&e)
+            && ["(unplayable)", "(error)", "video unavailable", "video is unavailable", "video is not available", "has been removed", "members-only", "available to this channel's members"]
+                .iter()
+                .any(|m| e.contains(m))
+}
+
 pub(crate) fn needs_sign_in(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
     verification_requested(&e)
@@ -1716,12 +1729,12 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
     hide_window(&mut cmd);
     let out = cmd.output()?;
     let result = ytdlp_inventory(video_id, &out);
-    if result.is_err() && crate::downloads::retry_with_ios(&String::from_utf8_lossy(&out.stderr)) {
+    if result.is_err() && crate::downloads::retry_with_fallback_client(&String::from_utf8_lossy(&out.stderr)) {
         let mut retry = Command::new(cmd.get_program());
         retry
             .args(cmd.get_args())
             .arg("--extractor-args")
-            .arg(crate::downloads::YTDLP_IOS);
+            .arg(crate::downloads::YTDLP_FALLBACK);
         retry.env("PYTHONIOENCODING", "utf-8");
         hide_window(&mut retry);
         if let Ok(o) = retry.output() {
@@ -1971,6 +1984,7 @@ pub fn pick_formats<'a>(
     let sdr = |f: &StreamFormat| -> u8 { (!is_hdr_codecs(&f.codecs)) as u8 };
     let st = crate::store::settings_snapshot();
     // "Enhanced bitrate": the highest-bitrate stream at the chosen resolution, whatever its codec
+    // (within the preferred codec, when one is chosen)
     let enhanced = st.enhanced_bitrate;
     let video = info
         .video
@@ -1982,8 +1996,8 @@ pub fn pick_formats<'a>(
                     fmt_class(f),
                     sdr(f),
                     f.fps,
+                    (codec_rank(f) == 3) as u32,
                     f.bitrate as u32 / 1000,
-                    codec_rank(f),
                 )
             } else {
                 (
@@ -2128,6 +2142,51 @@ pub fn mpv_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_refused_client_leaves_the_untried_ones() {
+        let e = "yt-dlp: ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot";
+        assert!(verification_requested(e));
+        assert_eq!(untried_clients(e), vec!["visionOS", "TV", "Android VR"]);
+        let e = "TV (signed in): LOGIN_REQUIRED\nvisionOS: LOGIN_REQUIRED";
+        assert_eq!(untried_clients(e), vec!["Android VR"]);
+        let auto = format!("{e}\nAndroid VR: LOGIN_REQUIRED");
+        assert!(untried_clients(&auto).is_empty());
+    }
+
+    /// Without a visitor id YouTube refuses visionOS on any network.
+    #[test]
+    #[ignore]
+    fn live_a_missing_visitor_id_is_renewed() {
+        let id = std::env::var("VID").unwrap_or_else(|_| "aqz-KE-bpKQ".into());
+        crate::store::update_settings(|s| s.stream_backend = "visionos".into());
+        let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).expect("up for an hour");
+        *VISITOR.lock() = Some((String::new(), old));
+        let refused = visionos(&id).map(|_| ()).expect_err("refused without a visitor id");
+        assert!(bot_check(&format!("{refused:#}")), "{refused:#}");
+        assert!(renew_visitor(std::time::Instant::now()));
+        assert_eq!(visionos(&id).expect("plays with a new visitor id").source, "visionos");
+        assert!(!renew_visitor(std::time::Instant::now()), "a fresh id isn't renewed again");
+    }
+
+    /// STREAMTUBE_TEST_PROXY=socks5h://127.0.0.1:1080
+    #[test]
+    #[ignore]
+    fn live_a_refused_client_plays_through_a_proxy() {
+        let id = std::env::var("VID").unwrap_or_else(|_| "aqz-KE-bpKQ".into());
+        let proxy = std::env::var("STREAMTUBE_TEST_PROXY").expect("STREAMTUBE_TEST_PROXY");
+        crate::store::update_settings(|s| s.proxy = proxy);
+        let info = with_other_clients(
+            &id,
+            anyhow!("yt-dlp: Sign in to confirm you're not a bot"),
+            &http::CancelToken::new(),
+        )
+        .expect("plays");
+        let url = info.hls_url.clone().or_else(|| info.video.first().map(|f| f.url.clone())).expect("a stream url");
+        let r = crate::player::proxy::agent(&url).get(&url).header("User-Agent", http::BROWSER_UA).header("Range", "bytes=0-1023").call().expect("fetch");
+        assert!(r.status().as_u16() < 400);
+        println!("{} status {}", info.source, r.status());
+    }
+
     /// STREAMTUBE_TEST_VIDEO=<id refused over one family> STREAMTUBE_TEST_IPV4_ONLY=0|1
     #[test]
     #[ignore]
@@ -2228,7 +2287,6 @@ mod tests {
             Err(e) => println!("[{n}] ERR {}", format!("{e:#}").replace('\n', " | ")),
         };
         show("visionos", &visionos(&id));
-        show("ios", &ios(&id));
         show("android", &android(&id));
         show("android_vr", &android_vr(&id));
         show("tv", &tv(&id));
@@ -2525,11 +2583,11 @@ mod kids_tests {
 
 #[cfg(test)]
 mod playability_tests {
-    use super::{needs_sign_in, playability_error};
+    use super::{attempted_clients, bot_check, needs_sign_in, playability_error};
     use serde_json::json;
 
     #[test]
-    fn localized_login_required_triggers_sign_in_fallback() {
+    fn localized_login_required_triggers_sign_in_fallback_and_family_retry() {
         let ru = json!({
             "playabilityStatus": {
                 "status": "LOGIN_REQUIRED",
@@ -2544,6 +2602,7 @@ mod playability_tests {
             "keeps localized reason: {err}"
         );
         assert!(needs_sign_in(&err), "must match LOGIN_REQUIRED: {err}");
+        assert!(bot_check(&err), "localized bot check must still retry the other family: {err}");
 
         let age = json!({
             "playabilityStatus": {
@@ -2553,6 +2612,7 @@ mod playability_tests {
         });
         let err = playability_error(&age, None).unwrap().to_string();
         assert!(needs_sign_in(&err), "must match AGE_CHECK_REQUIRED: {err}");
+        assert!(!bot_check(&err), "an age check is not a network bot check: {err}");
     }
 
     #[test]
@@ -2580,5 +2640,20 @@ mod playability_tests {
     fn ok_playability_has_no_error() {
         let ok = json!({ "playabilityStatus": { "status": "OK" } });
         assert!(playability_error(&ok, Some("visionOS")).is_none());
+    }
+
+    #[test]
+    fn lists_the_clients_an_error_tried_in_order() {
+        let err = "visionOS: Sign in to confirm you’re not a bot (LOGIN_REQUIRED)\n\
+                   Android: Sign in to confirm you’re not a bot (LOGIN_REQUIRED)\n\
+                   TV: Sign in to confirm you’re not a bot (LOGIN_REQUIRED)\n\
+                   yt-dlp: ERROR: [youtube] Sign in to confirm you’re not a bot\n\
+                   Android VR: Sign in to confirm you’re not a bot (LOGIN_REQUIRED)";
+        assert_eq!(
+            attempted_clients(err),
+            vec!["visionOS", "Android", "TV", "yt-dlp", "Android VR"]
+        );
+        assert_eq!(attempted_clients("yt-dlp: yt-dlp not found"), vec!["yt-dlp"]);
+        assert!(attempted_clients("connection refused").is_empty());
     }
 }
